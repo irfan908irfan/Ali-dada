@@ -1,4 +1,4 @@
-const API = 'https://my-shop-six-bice.vercel.app';
+const API = 'https://ali-dada-lilac.vercel.app';
 
 export async function getProducts() {
   try {
