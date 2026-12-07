@@ -51,6 +51,8 @@ app.post('/users', async (req, res) => {
 app.get('/users', async (req, res) => {
   res.json(await User.find());
 });
-
 const PORT = process.env.PORT || 5000;
-app.listen(PORT, () => console.log('Server ' + PORT + ' pe chal raha hai'));
+if (require.main === module) {
+  app.listen(PORT, () => console.log('Server ' + PORT + ' pe chal raha hai'));
+}
+module.exports = app;
