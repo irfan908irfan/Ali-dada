@@ -1,10 +1,30 @@
-export function getProducts() {
-  return [
-    { id: 1, name: "T-Shirt", category: "Clothes", price: 1500, image: "https://images.unsplash.com/photo-1521572163474-6864f9cf17ab?w=400" },
-    { id: 2, name: "Shoes", category: "Footwear", price: 4500, image: "https://images.unsplash.com/photo-1542291026-7eec264c27ff?w=400" },
-    { id: 3, name: "Watch", category: "Accessories", price: 8000, image: "https://images.unsplash.com/photo-1523275335684-37898b6baf30?w=400" },
-    { id: 4, name: "Headphones", category: "Electronics", price: 3500, image: "https://images.unsplash.com/photo-1505740420928-5e560c06d30e?w=400" },
-    { id: 5, name: "Bag", category: "Accessories", price: 2500, image: "https://images.unsplash.com/photo-1548036328-c9fa89d128fa?w=400" },
-    { id: 6, name: "Sunglasses", category: "Accessories", price: 1200, image: "https://images.unsplash.com/photo-1572635196237-14b3f281503f?w=400" }
-  ]
+const API = 'https://my-shop-backend.onrender.com';
+
+export async function getProducts() {
+  try {
+    const res = await fetch(`${API}/products`);
+    if (!res.ok) throw new Error('fail');
+    return await res.json();
+  } catch (e) {
+    // Backend abhi live nahi hai, is liye dummy products dikhao
+    return [
+      { _id: '1', name: 'T-Shirt', price: 1500, stock: 10, image: 'https://via.placeholder.com/300' },
+      { _id: '2', name: 'Shoes', price: 4500, stock: 5, image: 'https://via.placeholder.com/300' },
+      { _id: '3', name: 'Watch', price: 3500, stock: 8, image: 'https://via.placeholder.com/300' },
+    ];
+  }
 }
+
+export async function createOrder(order) {
+  try {
+    const res = await fetch(`${API}/orders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(order)
+    });
+    return await res.json();
+  } catch (e) {
+    alert('Order ho gaya! (Demo mode)');
+    return { success: true };
+  }
+      }
