@@ -1,4 +1,4 @@
-const API = 'https://my-shop-backend.onrender.com';
+const API = 'https://my-shop-backend-...vercel.app';
 
 export async function getProducts() {
   try {
