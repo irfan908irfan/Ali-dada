@@ -11,15 +11,16 @@ mongoose.connect(process.env.MONGO_URI || 'mongodb://localhost:27017/mydb')
   .then(() => console.log('MongoDB Connected'))
   .catch(err => console.log(err));
 
-const Product = require('./Product');
-const Order = require('./Order');
-const User = require('./UserModels');
-const AuditLog = require('./AuditLog');
+const Product = require('./models/Product');
+const Order = require('./models/Order');
+const User = require('./models/UserModels');
+const AuditLog = require('./models/AuditLog');
 
 app.get('/', (req, res) => {
   res.send('Backend chal raha hai');
 });
 
+// Products
 app.get('/products', async (req, res) => {
   res.json(await Product.find());
 });
@@ -30,30 +31,26 @@ app.post('/products', async (req, res) => {
   res.json(p);
 });
 
+// Orders
 app.get('/orders', async (req, res) => {
   res.json(await Order.find());
 });
 
 app.post('/orders', async (req, res) => {
   const o = await Order.create(req.body);
-  await AuditLog.create({ action: 'Order Placed', detail: 'New Order' });
+  await AuditLog.create({ action: 'Order Placed', detail: 'Total ' + o.total });
   res.json(o);
 });
 
-app.get('/audit', async (req, res) => {
-  res.json(await AuditLog.find().sort({ createdAt: -1 }));
+// Users
+app.post('/users', async (req, res) => {
+  const u = await User.create(req.body);
+  res.json(u);
 });
 
-app.post('/login', async (req, res) => {
-  const user = await User.findOne({ phone: req.body.phone, password: req.body.password });
-  if (!user) return res.status(401).json({ message: 'Galat phone ya password' });
-  res.json(user);
-});
-
-app.post('/register', async (req, res) => {
-  const user = await User.create(req.body);
-  res.json(user);
+app.get('/users', async (req, res) => {
+  res.json(await User.find());
 });
 
 const PORT = process.env.PORT || 5000;
-app.listen(PORT, () => console.log('Server running on ' + PORT));
+app.listen(PORT, () => console.log('Server ' + PORT + ' pe chal raha hai'));
