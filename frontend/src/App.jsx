@@ -1,269 +1,153 @@
-import React, { useState, useEffect } from 'react';
+import { useState } from "react";
+
+const STORES = [
+  { id: 1, name: "ALI DADA", owner: "M. Irfan", cat: "Kirana & Ghar", rating: 4.9, sales: "2.3k", img: "🛒", color: "#ff6b00", desc: "Desi Ghee, Chai, Chawal - Asli desi saman" },
+  { id: 2, name: "TechCraft", owner: "Ahmed Raza", cat: "Mobile & Tech", rating: 4.8, sales: "1.8k", img: "📱", color: "#2563eb", desc: "Mobile covers, chargers, earphones" },
+  { id: 3, name: "Fashion Hub", owner: "Ayesha Khan", cat: "Kapray & Fashion", rating: 4.7, sales: "3.1k", img: "👗", color: "#ec4899", desc: "Ladies suits, kurtis, dupattay" },
+  { id: 4, name: "ArtZone", owner: "Bilal Ahmed", cat: "Art & Handmade", rating: 4.9, sales: "950", img: "🎨", color: "#7c3aed", desc: "Handmade paintings, calligraphy" },
+  { id: 5, name: "Home Essentials", owner: "Fatima Ali", cat: "Ghar ka Saman", rating: 4.6, sales: "1.2k", img: "🏠", color: "#059669", desc: "Bartan, bed sheets, decoration" },
+  { id: 6, name: "Desi Foods", owner: "Ustad Ghaffar", cat: "Khanay Peenay", rating: 5.0, sales: "4.5k", img: "🍯", color: "#d97706", desc: "Shehed, achar, desi murabba" },
+];
 
 const PRODUCTS = [
-  { id: 1, name: 'Ali Dada Special Chai', price: 250, oldPrice: 350, img: '🍵', cat: 'Chai', rating: 4.8 },
-  { id: 2, name: 'Desi Ghee 1kg', price: 1800, oldPrice: 2100, img: '🧈', cat: 'Grocery', rating: 4.9 },
-  { id: 3, name: 'Basmati Chawal 5kg', price: 1450, oldPrice: 1600, img: '🍚', cat: 'Grocery', rating: 4.7 },
-  { id: 4, name: 'Kashmiri Chai Mix', price: 550, oldPrice: 650, img: '🫖', cat: 'Chai', rating: 4.6 },
-  { id: 5, name: 'Shahi Biscuit Pack', price: 320, oldPrice: 400, img: '🍪', cat: 'Bakery', rating: 4.5 },
-  { id: 6, name: 'Honey Pure 500g', price: 950, oldPrice: 1100, img: '🍯', cat: 'Grocery', rating: 4.8 },
+  { id: 1, storeId: 1, name: "Ali Dada Special Chai", price: 250, old: 350, img: "🍵", tag: "Best Seller" },
+  { id: 2, storeId: 1, name: "Desi Ghee 1kg", price: 1800, old: 2200, img: "🧈", tag: "Ramzan Offer" },
+  { id: 3, storeId: 1, name: "Basmati Chawal 5kg", price: 1450, old: 1700, img: "🍚", tag: "New" },
+  { id: 4, storeId: 2, name: "Wireless Earphones", price: 1499, old: 2500, img: "🎧", tag: "Hot" },
+  { id: 5, storeId: 2, name: "Fast Charger 25W", price: 999, old: 1500, img: "🔌", tag: "New" },
+  { id: 6, storeId: 3, name: "Ladies Lawn Suit", price: 2200, old: 3200, img: "👗", tag: "Eid Collection" },
+  { id: 7, storeId: 3, name: "Men Kurta", price: 1800, old: 2400, img: "👕", tag: "New" },
+  { id: 8, storeId: 4, name: "Handmade Painting", price: 3500, old: 5000, img: "🖼️", tag: "Unique" },
+  { id: 9, storeId: 5, name: "Bed Sheet Double", price: 1650, old: 2200, img: "🛏️", tag: "Best Seller" },
+  { id: 10, storeId: 6, name: "Khalis Shehed 1kg", price: 1950, old: 2600, img: "🍯", tag: "Khalis" },
+  { id: 11, storeId: 6, name: "Mix Achar 1kg", price: 650, old: 850, img: "🥒", tag: "Desi" },
+  { id: 12, storeId: 2, name: "Mobile Cover", price: 450, old: 700, img: "📱", tag: "New" },
 ];
 
 export default function App() {
-  const [page, setPage] = useState('home');
+  const [view, setView] = useState("home");
+  const [activeStore, setActiveStore] = useState(null);
   const [cart, setCart] = useState([]);
-  const [fav, setFav] = useState([]);
-  const [orders, setOrders] = useState([]);
-  const [search, setSearch] = useState('');
-  const [user, setUser] = useState(null);
-  const [showLogin, setShowLogin] = useState(false);
-  const [name, setName] = useState('');
-  const [phone, setPhone] = useState('');
-  const [sidebar, setSidebar] = useState(false);
+  const [showCart, setShowCart] = useState(false);
+  const [showCheckout, setShowCheckout] = useState(false);
+  const [search, setSearch] = useState("");
+  const [pay, setPay] = useState("COD");
 
-  useEffect(() => {
-    const savedCart = JSON.parse(localStorage.getItem('dada_cart') || '[]');
-    const savedFav = JSON.parse(localStorage.getItem('dada_fav') || '[]');
-    const savedOrders = JSON.parse(localStorage.getItem('dada_orders') || '[]');
-    const savedUser = JSON.parse(localStorage.getItem('dada_user') || 'null');
-    setCart(savedCart); setFav(savedFav); setOrders(savedOrders); setUser(savedUser);
-  }, []);
+  const addToCart = (p) => setCart([...cart, p]);
+  const total = cart.reduce((s, p) => s + p.price, 0);
+  const storeProducts = activeStore ? PRODUCTS.filter(p => p.storeId === activeStore.id) : PRODUCTS;
+  const filteredStores = STORES.filter(s => s.name.toLowerCase().includes(search.toLowerCase()) || s.cat.toLowerCase().includes(search.toLowerCase()));
 
-  useEffect(() => { localStorage.setItem('dada_cart', JSON.stringify(cart)); }, [cart]);
-  useEffect(() => { localStorage.setItem('dada_fav', JSON.stringify(fav)); }, [fav]);
-  useEffect(() => { localStorage.setItem('dada_orders', JSON.stringify(orders)); }, [orders]);
-
-  const addToCart = (p) => {
-    const ex = cart.find(i => i.id === p.id);
-    if (ex) setCart(cart.map(i => i.id === p.id ? { ...i, qty: i.qty + 1 } : i));
-    else setCart([...cart, { ...p, qty: 1 }]);
-    alert(p.name + ' Cart me add ho gaya!');
-  };
-
-  const toggleFav = (p) => {
-    if (fav.find(i => i.id === p.id)) setFav(fav.filter(i => i.id !== p.id));
-    else setFav([...fav, p]);
-  };
-
-  const placeOrder = () => {
-    if (cart.length === 0) return alert('Cart khali hai!');
-    if (!user) { setShowLogin(true); return alert('Pehle Login karo!'); }
-    const total = cart.reduce((s, i) => s + i.price * i.qty, 0);
-    const newOrder = { id: 'ORD-' + Date.now().toString().slice(-6), items: [...cart], total, date: new Date().toLocaleDateString('ur-PK'), status: 'Pending' };
-    setOrders([newOrder, ...orders]);
-    setCart([]);
-    setPage('orders');
-    alert('Order ho gaya! Shukriya!');
-  };
-
-  const doLogin = () => {
-    if (!name.trim() || !phone.trim()) return alert('Naam aur Phone likho!');
-    const u = { name, phone };
-    setUser(u); localStorage.setItem('dada_user', JSON.stringify(u));
-    setShowLogin(false); alert('Welcome ' + name + '!');
-  };
-
-  const filtered = PRODUCTS.filter(p => p.name.toLowerCase().includes(search.toLowerCase()));
-
-  const menu = [
-    { id: 'home', label: '🏠 Home / Dukaan', icon: '🏠' },
-    { id: 'orders', label: '📦 Mere Orders', icon: '📦' },
-    { id: 'favorites', label: '❤️ Favorites', icon: '❤️' },
-    { id: 'reviews', label: '⭐ Reviews', icon: '⭐' },
-    { id: 'profile', label: '👤 Profile', icon: '👤' },
-    { id: 'scanner', label: '📷 Scanner', icon: '📷' },
-    { id: 'contact', label: '📞 Contact', icon: '📞' },
-  ];
-
-  const renderProduct = (p) => (
-    <div key={p.id} style={styles.card}>
-      <div style={styles.emoji}>{p.img}</div>
-      <div style={{ fontSize: 11, color: '#888' }}>{p.cat} • ⭐ {p.rating}</div>
-      <div style={{ fontWeight: 'bold', margin: '4px 0' }}>{p.name}</div>
-      <div><span style={{ fontWeight: 'bold', color: '#673AB7' }}>Rs {p.price}</span> <span style={{ textDecoration: 'line-through', color: '#999', fontSize: 12 }}>Rs {p.oldPrice}</span></div>
-      <div style={{ display: 'flex', gap: 6, marginTop: 8 }}>
-        <button onClick={() => addToCart(p)} style={styles.addBtn}>Add to Cart</button>
-        <button onClick={() => toggleFav(p)} style={{ ...styles.favBtn, background: fav.find(i => i.id === p.id) ? '#ff5252' : '#eee', color: fav.find(i => i.id === p.id) ? '#fff' : '#000' }}>{fav.find(i => i.id === p.id) ? '♥' : '♡'}</button>
-      </div>
-    </div>
-  );
+  const openStore = (s) => { setActiveStore(s); setView("store"); window.scrollTo(0, 0); };
 
   return (
-    <div style={styles.wrap}>
-      {/* Header */}
-      <div style={styles.header}>
-        <button onClick={() => setSidebar(true)} style={styles.menuBtn}>☰</button>
-        <div onClick={() => setPage('home')} style={{ cursor: 'pointer' }}>
-          <div style={{ fontWeight: '900', fontSize: 20, lineHeight: 1 }}>ALI DADA</div>
-          <div style={{ fontSize: 11, color: '#ddd' }}>Apni Dukaan • Karachi</div>
+    <div style={{ fontFamily: "system-ui", background: "#f8f9fa", minHeight: "100vh" }}>
+      {/* HEADER */}
+      <div style={{ background: "#111827", color: "#fff", padding: "12px 16px", position: "sticky", top: 0, zIndex: 10 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", maxWidth: 1100, margin: "0 auto" }}>
+          <div onClick={() => setView("home")} style={{ cursor: "pointer", fontWeight: 800, fontSize: 20 }}>🛍️ <span style={{ color: "#ff6b00" }}>ALI DADA</span> BAZAAR</div>
+          <div style={{ display: "flex", gap: 10 }}>
+            <button onClick={() => setShowCart(true)} style={{ background: "#ff6b00", color: "#fff", border: "none", padding: "8px 14px", borderRadius: 20, fontWeight: 700 }}>🛒 Cart ({cart.length})</button>
+          </div>
         </div>
-        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-          <button onClick={() => setPage('favorites')} style={styles.iconBtn}>❤️ {fav.length}</button>
-          <button onClick={() => setPage('cart')} style={styles.iconBtn}>🛒 {cart.reduce((s, i) => s + i.qty, 0)}</button>
-          {user ? <button onClick={() => setPage('profile')} style={styles.loginBtn}>👤 {user.name.split(' ')[0]}</button> :
-            <button onClick={() => setShowLogin(true)} style={styles.loginBtn}>Login / Signup</button>}
+        <div style={{ maxWidth: 1100, margin: "12px auto 0" }}>
+          <input value={search} onChange={e => setSearch(e.target.value)} placeholder="🔍 Bazaar me dhoondo - Chai, Ghee, Suit, Mobile..." style={{ width: "100%", padding: "11px 14px", borderRadius: 12, border: "none", fontSize: 14 }} />
         </div>
       </div>
 
-      {/* Sidebar */}
-      {sidebar && (
-        <div style={styles.overlay} onClick={() => setSidebar(false)}>
-          <div style={styles.sidebar} onClick={e => e.stopPropagation()}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <b style={{ fontSize: 18 }}>ALI DADA</b>
-              <button onClick={() => setSidebar(false)} style={styles.closeBtn}>✕</button>
-            </div>
-            <div style={{ fontSize: 12, color: '#666', marginBottom: 12 }}>{user ? `Assalam-o-Alaikum, ${user.name}` : 'Welcome Guest'}</div>
-            {menu.map(m => (
-              <div key={m.id} onClick={() => { setPage(m.id); setSidebar(false); }} style={{ ...styles.menuItem, background: page === m.id ? '#673AB7' : '#fff', color: page === m.id ? '#fff' : '#000' }}>{m.label}</div>
+      {view === "home" && (
+        <div style={{ maxWidth: 1100, margin: "0 auto", padding: "16px" }}>
+          <div style={{ background: "linear-gradient(135deg,#ff6b00,#ff9a3d)", color: "#fff", borderRadius: 18, padding: 22 }}>
+            <h1 style={{ margin: 0, fontSize: 26 }}>Discover Unique Creations<br />from Amazing Creators ✨</h1>
+            <p style={{ opacity: 0.9 }}>Sab Dukaanain Ek Jagah - Kirana, Fashion, Tech, Food</p>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}><span style={{ background: "rgba(255,255,255,.25)", padding: "6px 12px", borderRadius: 20 }}>🔥 Ramzan Offer</span><span style={{ background: "rgba(255,255,255,.25)", padding: "6px 12px", borderRadius: 20 }}>🚚 Free Delivery 2000+</span><span style={{ background: "rgba(255,255,255,.25)", padding: "6px 12px", borderRadius: 20 }}>💰 COD Available</span></div>
+          </div>
+
+          <h2 style={{ margin: "22px 0 12px" }}>🏆 Top Creator Stores</h2>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(160px,1fr))", gap: 12 }}>
+            {filteredStores.map(s => (
+              <div key={s.id} onClick={() => openStore(s)} style={{ background: "#fff", borderRadius: 16, padding: 14, cursor: "pointer", textAlign: "center", boxShadow: "0 2px 10px rgba(0,0,0,.06)" }}>
+                <div style={{ fontSize: 38 }}>{s.img}</div>
+                <div style={{ fontWeight: 800 }}>{s.name}</div>
+                <div style={{ fontSize: 12, color: "#666" }}>{s.cat}</div>
+                <div style={{ fontSize: 12, marginTop: 4 }}>⭐ {s.rating} • {s.sales} sales</div>
+                <div style={{ background: s.color, color: "#fff", padding: "6px", borderRadius: 8, marginTop: 8, fontSize: 12, fontWeight: 700 }}>Visit Store →</div>
+              </div>
             ))}
-            <div style={{ marginTop: 16, padding: 12, background: '#f3eaff', borderRadius: 10, fontSize: 13 }}>
-              <b>🎉 Aaj ki Offer</b><br />Rs 1000+ order par FREE Delivery!
-            </div>
-            {user && <button onClick={() => { setUser(null); localStorage.removeItem('dada_user'); setSidebar(false); }} style={styles.logoutBtn}>Logout</button>}
           </div>
-        </div>
-      )}
 
-      {/* Search */}
-      {page === 'home' && (
-        <div style={{ padding: '12px 16px 0' }}>
-          <input value={search} onChange={e => setSearch(e.target.value)} placeholder="🔍 Kya chahiye? Chai, Ghee, Chawal..." style={styles.search} />
-          <div style={styles.banner}>
-            <div style={{ fontSize: 22, fontWeight: '900' }}>Ramzan Offer! 🌙</div>
-            <div style={{ fontSize: 13 }}>Har cheez par 20% tak discount</div>
-            <button onClick={() => setSearch('')} style={styles.bannerBtn}>Shop Now →</button>
-          </div>
-        </div>
-      )}
-
-      <div style={{ padding: 16 }}>
-        {page === 'home' && (
-          <>
-            <h3 style={{ margin: '0 0 10px' }}>🔥 Best Sellers</h3>
-            <div style={styles.grid}>{filtered.map(renderProduct)}</div>
-            {filtered.length === 0 && <p>Kuch nahi mila, doosra naam likho.</p>}
-          </>
-        )}
-
-        {page === 'cart' && (
-          <>
-            <h3>🛒 Cart ({cart.length})</h3>
-            {cart.length === 0 ? <p>Cart khali hai. Home se add karo.</p> : <>
-              {cart.map(i => (
-                <div key={i.id} style={styles.cartRow}>
-                  <span style={{ fontSize: 24 }}>{i.img}</span>
-                  <div style={{ flex: 1 }}><b>{i.name}</b><br /><span>Rs {i.price} x {i.qty} = Rs {i.price * i.qty}</span></div>
-                  <button onClick={() => setCart(cart.map(c => c.id === i.id ? { ...c, qty: c.qty + 1 } : c))}>+</button>
-                  <button onClick={() => setCart(cart.map(c => c.id === i.id ? { ...c, qty: Math.max(1, c.qty - 1) } : c))}>-</button>
-                  <button onClick={() => setCart(cart.filter(c => c.id !== i.id))}>🗑️</button>
+          <h2 style={{ margin: "22px 0 12px" }}>🔥 Trending Products - Pooray Bazaar Se</h2>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(160px,1fr))", gap: 12 }}>
+            {PRODUCTS.map(p => {
+              const st = STORES.find(s => s.id === p.storeId);
+              return (
+                <div key={p.id} style={{ background: "#fff", borderRadius: 16, overflow: "hidden", boxShadow: "0 2px 10px rgba(0,0,0,.06)" }}>
+                  <div style={{ fontSize: 42, textAlign: "center", padding: "14px 0", background: "#fff7ed" }}>{p.img}<div style={{ fontSize: 11, background: "#ff6b00", color: "#fff", display: "inline-block", padding: "2px 8px", borderRadius: 10 }}>{p.tag}</div></div>
+                  <div style={{ padding: 10 }}>
+                    <div style={{ fontSize: 11, color: "#ff6b00", fontWeight: 700 }}>{st?.name}</div>
+                    <div style={{ fontWeight: 700, fontSize: 13, minHeight: 32 }}>{p.name}</div>
+                    <div><b>Rs {p.price}</b> <s style={{ color: "#999", fontSize: 12 }}>Rs {p.old}</s></div>
+                    <button onClick={() => addToCart(p)} style={{ width: "100%", background: "#111827", color: "#fff", border: "none", padding: "8px", borderRadius: 8, marginTop: 6, fontWeight: 700 }}>Add to Cart</button>
+                  </div>
                 </div>
-              ))}
-              <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 'bold', marginTop: 12, fontSize: 18 }}>
-                <span>Total:</span><span>Rs {cart.reduce((s, i) => s + i.price * i.qty, 0)}</span>
-              </div>
-              <button onClick={placeOrder} style={styles.orderBtn}>✅ Order Place Karo (COD)</button>
-            </>}
-          </>
-        )}
-
-        {page === 'orders' && (
-          <>
-            <h3>📦 Mere Orders</h3>
-            {orders.length === 0 ? <p>Abhi koi order nahi hai.</p> : orders.map(o => (
-              <div key={o.id} style={styles.orderCard}>
-                <div style={{ display: 'flex', justifyContent: 'space-between' }}><b>{o.id}</b><span style={styles.status}>{o.status}</span></div>
-                <div style={{ fontSize: 13, color: '#666' }}>{o.date} • {o.items.map(i => i.name).join(', ')}</div>
-                <div style={{ fontWeight: 'bold', marginTop: 6 }}>Total: Rs {o.total} (COD)</div>
-              </div>
-            ))}
-          </>
-        )}
-
-        {page === 'favorites' && (
-          <>
-            <h3>❤️ Favorites</h3>
-            {fav.length === 0 ? <p>Abhi koi favorite nahi. Dil ♥ dabao.</p> : <div style={styles.grid}>{fav.map(renderProduct)}</div>}
-          </>
-        )}
-
-        {page === 'reviews' && (
-          <>
-            <h3>⭐ Reviews</h3>
-            {PRODUCTS.map(p => (
-              <div key={p.id} style={styles.orderCard}><b>{p.name}</b><div>⭐⭐⭐⭐⭐ {p.rating} - "Bohot acha product hai, Ali Dada zindabad!"</div><div style={{ fontSize: 12, color: '#888' }}>- Customer, Karachi</div></div>
-            ))}
-          </>
-        )}
-
-        {page === 'profile' && (
-          <>
-            <h3>👤 Profile</h3>
-            {user ? (
-              <div style={styles.orderCard}><b>{user.name}</b><br />Phone: {user.phone}<br />Orders: {orders.length} • Favorites: {fav.length}<br /><br /><button onClick={() => { setUser(null); localStorage.removeItem('dada_user'); }} style={styles.logoutBtn}>Logout</button></div>
-            ) : <><p>Login nahi ho. Login karo.</p><button onClick={() => setShowLogin(true)} style={styles.orderBtn}>Login / Signup</button></>}
-          </>
-        )}
-
-        {page === 'scanner' && (
-          <>
-            <h3>📷 Scanner</h3>
-            <div style={{ border: '2px dashed #673AB7', borderRadius: 12, padding: 24, textAlign: 'center', background: '#f9f5ff' }}>
-              <div style={{ fontSize: 48 }}>📷</div>
-              <p>Product ka barcode scan karo</p>
-              <button onClick={() => alert('Camera permission chahiye. Mobile me kholo, scanner khul jayega!')} style={styles.orderBtn}>Camera Kholo</button>
-              <p style={{ fontSize: 12, color: '#888' }}>Note: Browser me camera ke liye HTTPS chahiye, Vercel pe chalega.</p>
-            </div>
-          </>
-        )}
-
-        {page === 'contact' && (
-          <>
-            <h3>📞 Contact</h3>
-            <div style={styles.orderCard}><b>ALI DADA STORE</b><br />📍 Karachi, Sindh, Pakistan<br />📞 0300-1234567<br />📧 alidada@gmail.com<br />🕐 Subah 9 - Raat 11<br /><br /><button onClick={() => alert('WhatsApp khul raha hai...')} style={{ ...styles.orderBtn, background: '#25D366' }}>💬 WhatsApp Karo</button></div>
-          </>
-        )}
-      </div>
-
-      {/* Login Popup */}
-      {showLogin && (
-        <div style={styles.overlay}>
-          <div style={styles.loginBox}>
-            <div style={{ display: 'flex', justifyContent: 'space-between' }}><h3 style={{ margin: 0 }}>Login / Signup</h3><button onClick={() => setShowLogin(false)}>✕</button></div>
-            <p style={{ fontSize: 13, color: '#666' }}>Naam aur Phone likho, bas ho gaya!</p>
-            <input value={name} onChange={e => setName(e.target.value)} placeholder="Apna Naam" style={styles.input} />
-            <input value={phone} onChange={e => setPhone(e.target.value)} placeholder="Phone: 0300-1234567" style={styles.input} />
-            <button onClick={doLogin} style={styles.orderBtn}>✅ Login Karo</button>
+              );
+            })}
           </div>
         </div>
       )}
+
+      {view === "store" && activeStore && (
+        <div style={{ maxWidth: 1100, margin: "0 auto", padding: 16 }}>
+          <button onClick={() => setView("home")} style={{ border: "none", background: "#fff", padding: "8px 12px", borderRadius: 8 }}>← Back to Bazaar</button>
+          <div style={{ background: activeStore.color, color: "#fff", borderRadius: 18, padding: 20, marginTop: 12, display: "flex", gap: 14, alignItems: "center" }}>
+            <div style={{ fontSize: 56 }}>{activeStore.img}</div>
+            <div><h2 style={{ margin: 0 }}>{activeStore.name}</h2><p style={{ margin: "4px 0", opacity: 0.9 }}>{activeStore.desc}</p><span>⭐ {activeStore.rating} • {activeStore.sales} sales • Owner: {activeStore.owner}</span></div>
+          </div>
+          <h3 style={{ marginTop: 18 }}>Products from {activeStore.name}</h3>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(160px,1fr))", gap: 12 }}>
+            {storeProducts.map(p => (
+              <div key={p.id} style={{ background: "#fff", borderRadius: 16, padding: 12, textAlign: "center" }}>
+                <div style={{ fontSize: 44 }}>{p.img}</div>
+                <div style={{ fontWeight: 700 }}>{p.name}</div>
+                <div><b>Rs {p.price}</b> <s style={{ color: "#999" }}>Rs {p.old}</s></div>
+                <button onClick={() => addToCart(p)} style={{ width: "100%", background: "#ff6b00", color: "#fff", border: "none", padding: "8px", borderRadius: 8, marginTop: 6, fontWeight: 700 }}>Add to Cart</button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* CART */}
+      {showCart && (
+        <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,.5)", display: "flex", justifyContent: "flex-end", zIndex: 20 }}>
+          <div style={{ background: "#fff", width: 360, maxWidth: "90%", padding: 18, overflowY: "auto" }}>
+            <div style={{ display: "flex", justifyContent: "space-between" }}><h3>🛒 Cart ({cart.length})</h3><button onClick={() => setShowCart(false)}>✕</button></div>
+            {cart.length === 0 ? <p>Cart khaali hai, Bazaar se kuch lo!</p> : cart.map((p, i) => <div key={i} style={{ display: "flex", justifyContent: "space-between", padding: "8px 0", borderBottom: "1px solid #eee" }}><span>{p.img} {p.name}</span><b>Rs {p.price}</b></div>)}
+            <h3>Total: Rs {total}</h3>
+            <p style={{ fontSize: 13, color: "#059669" }}>{total >= 2000 ? "✅ Free Delivery!" : `Free Delivery ke liye Rs ${2000 - total} aur lo`}</p>
+            <button onClick={() => { setShowCart(false); setShowCheckout(true); }} style={{ width: "100%", background: "#ff6b00", color: "#fff", border: "none", padding: "12px", borderRadius: 10, fontWeight: 800 }}>Checkout →</button>
+          </div>
+        </div>
+      )}
+
+      {/* CHECKOUT */}
+      {showCheckout && (
+        <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,.5)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 30, padding: 16 }}>
+          <div style={{ background: "#fff", borderRadius: 16, padding: 20, width: 400, maxWidth: "100%" }}>
+            <h3>Checkout - ALI DADA BAZAAR</h3>
+            <p>Total: <b>Rs {total}</b></p>
+            <label>Naam</label><input placeholder="Apna naam" style={{ width: "100%", padding: 10, margin: "4px 0 10px", borderRadius: 8, border: "1px solid #ddd" }} />
+            <label>Phone</label><input placeholder="03XXXXXXXXX" style={{ width: "100%", padding: 10, margin: "4px 0 10px", borderRadius: 8, border: "1px solid #ddd" }} />
+            <label>Address</label><input placeholder="Ghar ka address, Bahawalpur" style={{ width: "100%", padding: 10, margin: "4px 0 10px", borderRadius: 8, border: "1px solid #ddd" }} />
+            <p><b>Payment:</b></p>
+            {["COD", "JAZZCASH", "EASYPAISA"].map(m => <label key={m} style={{ display: "block", padding: "8px", border: pay === m ? "2px solid #ff6b00" : "1px solid #ddd", borderRadius: 8, marginBottom: 6 }}><input type="radio" checked={pay === m} onChange={() => setPay(m)} /> {m === "COD" ? "💵 Cash on Delivery" : m === "JAZZCASH" ? "📱 JazzCash" : "📱 EasyPaisa"}</label>)}
+            <button onClick={() => { alert("Shukriya! Order mil gaya! " + pay + " se Rs " + total); setCart([]); setShowCheckout(false); setView("home"); }} style={{ width: "100%", background: "#059669", color: "#fff", border: "none", padding: "12px", borderRadius: 10, fontWeight: 800, marginTop: 8 }}>Place Order - Rs {total}</button>
+            <button onClick={() => setShowCheckout(false)} style={{ width: "100%", marginTop: 8, padding: 10, borderRadius: 10 }}>Cancel</button>
+          </div>
+        </div>
+      )}
+
+      <div style={{ textAlign: "center", padding: 20, color: "#666", fontSize: 13 }}>ALI DADA BAZAAR • Bahawalpur • JazzCash | EasyPaisa | COD • Creator Wallet | Admin Dashboard</div>
     </div>
   );
-}
-
-const styles = {
-  wrap: { fontFamily: 'system-ui, Arial', background: '#f6f6f6', minHeight: '100vh', maxWidth: 480, margin: '0 auto', paddingBottom: 40 },
-  header: { background: '#673AB7', color: '#fff', padding: '12px 14px', display: 'flex', alignItems: 'center', gap: 10, position: 'sticky', top: 0, zIndex: 10 },
-  menuBtn: { background: 'rgba(255,255,255,0.2)', border: 'none', color: '#fff', fontSize: 20, borderRadius: 8, padding: '4px 10px', cursor: 'pointer' },
-  iconBtn: { background: '#fff', border: 'none', borderRadius: 20, padding: '6px 10px', cursor: 'pointer', fontWeight: 'bold' },
-  loginBtn: { background: '#FFC107', border: 'none', borderRadius: 20, padding: '7px 12px', cursor: 'pointer', fontWeight: 'bold' },
-  overlay: { position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.5)', zIndex: 50, display: 'flex' },
-  sidebar: { background: '#fff', width: 280, padding: 16, height: '100%', overflowY: 'auto' },
-  closeBtn: { border: 'none', background: '#eee', borderRadius: 20, padding: '5px 10px', cursor: 'pointer' },
-  menuItem: { padding: '11px 12px', borderRadius: 10, marginBottom: 6, cursor: 'pointer', fontWeight: '600' },
-  logoutBtn: { background: '#ff5252', color: '#fff', border: 'none', padding: '10px', borderRadius: 10, width: '100%', marginTop: 12, cursor: 'pointer', fontWeight: 'bold' },
-  search: { width: '100%', padding: 12, borderRadius: 12, border: '1px solid #ddd', fontSize: 14, boxSizing: 'border-box' },
-  banner: { background: 'linear-gradient(135deg,#673AB7,#9C27B0)', color: '#fff', borderRadius: 14, padding: 16, marginTop: 12 },
-  bannerBtn: { background: '#FFC107', border: 'none', padding: '8px 14px', borderRadius: 20, fontWeight: 'bold', marginTop: 10, cursor: 'pointer' },
-  grid: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 },
-  card: { background: '#fff', borderRadius: 12, padding: 12, boxShadow: '0 1px 4px rgba(0,0,0,0.06)' },
-  emoji: { fontSize: 36, textAlign: 'center', background: '#f3eaff', borderRadius: 10, padding: 10, marginBottom: 8 },
-  addBtn: { background: '#673AB7', color: '#fff', border: 'none', padding: '7px 10px', borderRadius: 8, flex: 1, cursor: 'pointer', fontWeight: 'bold', fontSize: 12 },
-  favBtn: { border: 'none', borderRadius: 8, padding: '7px 10px', cursor: 'pointer' },
-  cartRow: { background: '#fff', padding: 10, borderRadius: 10, marginBottom: 8, display: 'flex', gap: 8, alignItems: 'center' },
-  orderBtn: { background: '#673AB7', color: '#fff', border: 'none', padding: '12px', borderRadius: 12, width: '100%', marginTop: 12, cursor: 'pointer', fontWeight: 'bold', fontSize: 15 },
-  orderCard: { background: '#fff', padding: 14, borderRadius: 12, marginBottom: 10 },
-  status: { background: '#FFF3CD', padding: '3px 10px', borderRadius: 20, fontSize: 12 },
-  loginBox: { background: '#fff', margin: 'auto', padding: 20, borderRadius: 16, width: '90%', maxWidth: 360 },
-  input: { width: '100%', padding: 11, borderRadius: 10, border: '1px solid #ddd', marginBottom: 10, boxSizing: 'border-box', fontSize: 14 },
-};
+   }
