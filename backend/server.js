@@ -21,7 +21,7 @@ const {
   Coupon,
   DomainInvariantError,
   OptimisticLockError
-} = require('./models/orderAndCoupon.saas');
+} = require('./models/Order');
 
 dotenv.config();
 
