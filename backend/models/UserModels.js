@@ -11,6 +11,62 @@ const internationalPhonePattern = /^\+?[0-9]{10,15}$/;
 const emailPattern = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
 const bcryptHashPattern = /^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$/;
 const slugPattern = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const ibanPattern = /^PK\d{2}[A-Z0-9]{4,30}$/;
+
+// Subscription plan policies (prices in minor units / paisa for PKR)
+const SUBSCRIPTION_PLANS = {
+  FREE: {
+    code: 'FREE',
+    priceMinor: 0,
+    durationDays: null,
+    maxProducts: 10,
+    allowCustomDomain: false,
+    allowPriorityPayout: false
+  },
+  STARTER: {
+    code: 'STARTER',
+    priceMinor: 199900,
+    durationDays: 30,
+    maxProducts: 100,
+    allowCustomDomain: false,
+    allowPriorityPayout: true
+  },
+  PRO: {
+    code: 'PRO',
+    priceMinor: 499900,
+    durationDays: 30,
+    maxProducts: 1000,
+    allowCustomDomain: true,
+    allowPriorityPayout: true
+  },
+  ENTERPRISE: {
+    code: 'ENTERPRISE',
+    priceMinor: 1499900,
+    durationDays: 30,
+    maxProducts: null,
+    allowCustomDomain: true,
+    allowPriorityPayout: true
+  }
+};
+
+const NOTIFICATION_TYPES = [
+  'CREATOR_SIGNUP',
+  'CREATOR_VERIFIED',
+  'CREATOR_SUSPENDED',
+  'CREATOR_RESTORED',
+  'CUSTOMER_SIGNUP',
+  'CUSTOMER_SECURITY_ALERT',
+  'PASSWORD_RESET',
+  'LOGIN_SECURITY_ALERT',
+  'SUBSCRIPTION_ACTIVATED',
+  'SUBSCRIPTION_EXPIRING',
+  'SUBSCRIPTION_EXPIRED',
+  'SUBSCRIPTION_RENEWED',
+  'PAYOUT_METHOD_CHANGED',
+  'PROFILE_CHANGED'
+];
+
+const RECIPIENT_ROLES = ['CREATOR', 'CUSTOMER', 'ADMIN', 'SUPER_ADMIN'];
 
 const CREATOR_PROTECTED_FIELDS = [
   'role',
@@ -20,10 +76,13 @@ const CREATOR_PROTECTED_FIELDS = [
   'earningsBalance',
   'pendingBalance',
   'payoutLockedBalance',
+  'refundHoldBalance',
   'platformAdjustmentBalance',
   'refreshTokenJti',
   'isDeleted',
-  'deletedAt'
+  'deletedAt',
+  'subscription',
+  'payoutMethodAudit'
 ];
 
 const CUSTOMER_PROTECTED_FIELDS = [
@@ -33,6 +92,9 @@ const CUSTOMER_PROTECTED_FIELDS = [
   'isDeleted',
   'deletedAt'
 ];
+
+const CUSTOMER_IMMUTABLE_PROFILE_FIELDS = ['email', 'passwordHash', 'tenantId'];
+const CREATOR_IMMUTABLE_PROFILE_FIELDS = ['email', 'passwordHash', 'tenantId', 'storeSlug', 'role'];
 
 // --------------------------------------------------
 // 1. Common Helpers & Security Validators
@@ -307,40 +369,221 @@ function mapCustomerAddressToOrderShipping(address) {
   };
 }
 
+function assertValidCredentialsInput({ email, password }) {
+  const normalizedEmail = stripControlCharacters(email || '').toLowerCase();
+  if (!emailPattern.test(normalizedEmail)) {
+    throw new Error('Valid email address is required.');
+  }
+  if (typeof password !== 'string' || password.length < 8 || password.length > 128) {
+    throw new Error('Password must be between 8 and 128 characters.');
+  }
+  return normalizedEmail;
+}
+
+function validateCreatorSignupPayload(payload) {
+  if (!payload || typeof payload !== 'object') {
+    throw new Error('Creator signup payload is required.');
+  }
+  assertValidCredentialsInput({ email: payload.email, password: payload.password || 'Pass@1234' });
+  if (!hasMinTrimmedLength(payload.storeName, 2)) {
+    throw new Error('Valid storeName is required.');
+  }
+  if (!hasMinTrimmedLength(payload.ownerName, 2)) {
+    throw new Error('Valid ownerName is required.');
+  }
+  const normalizedSlug = stripControlCharacters(payload.storeSlug || '').toLowerCase();
+  if (!slugPattern.test(normalizedSlug)) {
+    throw new Error('Valid storeSlug is required.');
+  }
+  if (!isValidPhone(payload.phone || '')) {
+    throw new Error('Valid creator phone number is required.');
+  }
+}
+
+function validateCustomerSignupPayload(payload) {
+  if (!payload || typeof payload !== 'object') {
+    throw new Error('Customer signup payload is required.');
+  }
+  assertValidCredentialsInput({ email: payload.email, password: payload.password || 'Pass@1234' });
+  if (!hasMinTrimmedLength(payload.fullName, 2)) {
+    throw new Error('Valid fullName is required.');
+  }
+  if (!isValidPhone(payload.phone || '')) {
+    throw new Error('Valid customer phone number is required.');
+  }
+  if (Array.isArray(payload.addresses) && payload.addresses.length > MAX_ADDRESSES_PER_CUSTOMER) {
+    throw new Error(`Maximum ${MAX_ADDRESSES_PER_CUSTOMER} addresses allowed.`);
+  }
+}
+
+function issueSessionJti() {
+  return crypto.randomBytes(24).toString('hex');
+}
+
+// --------------------------------------------------
+// 2. Subscription, Payout & Balance Helpers
+// --------------------------------------------------
+
+function getPlanConfig(planCode) {
+  const normalized = stripControlCharacters(planCode || 'FREE').toUpperCase();
+  const plan = SUBSCRIPTION_PLANS[normalized];
+  if (!plan) {
+    throw new Error(`Invalid subscription plan: ${planCode}`);
+  }
+  return plan;
+}
+
 function normalizeCreatorSubscription(sub, now = new Date()) {
   const current =
     sub && typeof sub.toObject === 'function'
       ? sub.toObject()
       : { ...(sub || {}) };
 
-  let planCode = current.planCode || 'FREE';
+  const planConfig = getPlanConfig(current.planCode || 'FREE');
+  const planCode = planConfig.code;
   let status = current.status || 'ACTIVE';
+  const startedAt = current.startedAt ? new Date(current.startedAt) : now;
   const expiresAt = current.expiresAt ? new Date(current.expiresAt) : null;
+  const paymentReference = stripControlCharacters(current.paymentReference || '');
+  const paymentVerified = Boolean(current.paymentVerified);
+  const paymentVerifiedAt = current.paymentVerifiedAt
+    ? new Date(current.paymentVerifiedAt)
+    : null;
+  const paymentVerifiedBy = current.paymentVerifiedBy || null;
+  const activeProductCount = isSafeInteger(current.activeProductCount)
+    ? Math.max(0, current.activeProductCount)
+    : 0;
+  const autoRenew = Boolean(current.autoRenew);
 
-  if (
-    planCode !== 'FREE' &&
-    expiresAt &&
-    !Number.isNaN(expiresAt.getTime()) &&
-    expiresAt <= now
-  ) {
-    status = 'EXPIRED';
-    if (!current.autoRenew) {
-      planCode = 'FREE';
-      status = 'ACTIVE';
-    }
+  if (planCode === 'FREE') {
+    return {
+      planCode: 'FREE',
+      status: status === 'SUSPENDED' || status === 'CANCELLED' ? status : 'ACTIVE',
+      startedAt,
+      expiresAt: null,
+      autoRenew: false,
+      paymentReference: paymentReference || 'FREE-TIER',
+      paymentVerified: true,
+      paymentVerifiedAt: paymentVerifiedAt || startedAt,
+      paymentVerifiedBy,
+      maxProducts: SUBSCRIPTION_PLANS.FREE.maxProducts,
+      activeProductCount,
+      lastRenewedAt: current.lastRenewedAt ? new Date(current.lastRenewedAt) : null
+    };
   }
 
-  if (planCode === 'FREE' && status === 'EXPIRED') {
-    status = 'ACTIVE';
+  if (expiresAt && !Number.isNaN(expiresAt.getTime()) && expiresAt <= now) {
+    status = 'EXPIRED';
+    if (autoRenew && paymentVerified && paymentReference) {
+      const renewedStart = now;
+      const renewedExpiry = new Date(
+        now.getTime() + (planConfig.durationDays || 30) * 24 * 60 * 60 * 1000
+      );
+      return {
+        planCode,
+        status: 'ACTIVE',
+        startedAt: renewedStart,
+        expiresAt: renewedExpiry,
+        autoRenew: true,
+        paymentReference,
+        paymentVerified: true,
+        paymentVerifiedAt: paymentVerifiedAt || renewedStart,
+        paymentVerifiedBy,
+        maxProducts: planConfig.maxProducts,
+        activeProductCount,
+        lastRenewedAt: renewedStart
+      };
+    }
   }
 
   return {
     planCode,
     status,
-    startedAt: current.startedAt || now,
-    expiresAt: planCode === 'FREE' ? null : expiresAt,
-    autoRenew: Boolean(current.autoRenew)
+    startedAt,
+    expiresAt,
+    autoRenew,
+    paymentReference,
+    paymentVerified,
+    paymentVerifiedAt,
+    paymentVerifiedBy,
+    maxProducts: planConfig.maxProducts,
+    activeProductCount,
+    lastRenewedAt: current.lastRenewedAt ? new Date(current.lastRenewedAt) : null
   };
+}
+
+function validateSubscriptionStrict(sub) {
+  if (!sub) return;
+  const planConfig = getPlanConfig(sub.planCode || 'FREE');
+
+  if (planConfig.code !== 'FREE') {
+    if (!sub.paymentReference || sub.paymentReference.length < 4) {
+      throw new Error(
+        `paymentReference is required for ${planConfig.code} subscription plan.`
+      );
+    }
+    if (sub.status === 'ACTIVE' && !sub.paymentVerified) {
+      throw new Error(
+        `paymentVerified must be true before activating ${planConfig.code} subscription.`
+      );
+    }
+    if (
+      sub.expiresAt &&
+      !(sub.expiresAt instanceof Date) &&
+      Number.isNaN(new Date(sub.expiresAt).getTime())
+    ) {
+      throw new Error('Invalid subscription expiresAt date.');
+    }
+  }
+
+  if (
+    planConfig.maxProducts !== null &&
+    isSafeInteger(sub.activeProductCount) &&
+    sub.activeProductCount > planConfig.maxProducts
+  ) {
+    throw new Error(
+      `Product quota exceeded for ${planConfig.code} plan (max ${planConfig.maxProducts} products).`
+    );
+  }
+}
+
+function isSubscriptionActive(sub, now = new Date()) {
+  const normalized = normalizeCreatorSubscription(sub, now);
+  if (normalized.planCode === 'FREE') {
+    return normalized.status === 'ACTIVE';
+  }
+  if (normalized.status !== 'ACTIVE') return false;
+  if (normalized.expiresAt && new Date(normalized.expiresAt) <= now) return false;
+  return true;
+}
+
+function assertCreatorCanCreateProduct(creator, additionalProducts = 1, now = new Date()) {
+  if (!creator || creator.isDeleted || creator.accountStatus !== 'Active') {
+    throw new Error('Creator account must be Active to manage products.');
+  }
+
+  const sub = normalizeCreatorSubscription(creator.subscription, now);
+
+  if (sub.planCode !== 'FREE' && !isSubscriptionActive(sub, now)) {
+    throw new Error(
+      'Subscription has expired. Renew your plan to add new products.'
+    );
+  }
+
+  if (!isSafeInteger(additionalProducts) || additionalProducts < 1) {
+    throw new Error('additionalProducts must be a positive integer.');
+  }
+
+  if (sub.maxProducts !== null) {
+    const projectedCount = (sub.activeProductCount || 0) + additionalProducts;
+    if (projectedCount > sub.maxProducts) {
+      throw new Error(
+        `Product quota reached (${sub.activeProductCount}/${sub.maxProducts}) for ${sub.planCode} plan.`
+      );
+    }
+  }
+
+  return true;
 }
 
 function normalizeCreatorPayoutMethod(method) {
@@ -349,13 +592,15 @@ function normalizeCreatorPayoutMethod(method) {
       ? method.toObject()
       : { ...(method || {}) };
 
-  const methodType = m.methodType || 'JAZZCASH';
+  const methodType = stripControlCharacters(m.methodType || 'JAZZCASH').toUpperCase();
   const accountTitle = stripControlCharacters(m.accountTitle || '');
   const mobileAccount = m.mobileAccount
     ? normalizePhoneByContext(m.mobileAccount, { preferPk: true })
     : '';
   const bankName = stripControlCharacters(m.bankName || '');
-  const ibanOrAccount = stripControlCharacters(m.ibanOrAccount || '').toUpperCase();
+  const ibanOrAccount = stripControlCharacters(m.ibanOrAccount || '')
+    .replace(/\s+/g, '')
+    .toUpperCase();
 
   const hasAnyDetails = Boolean(
     accountTitle || mobileAccount || bankName || ibanOrAccount
@@ -374,7 +619,7 @@ function normalizeCreatorPayoutMethod(method) {
   }
 
   return {
-    methodType,
+    methodType: methodType === 'EASYPAISA' ? 'EASYPAISA' : 'JAZZCASH',
     accountTitle,
     mobileAccount,
     bankName: '',
@@ -387,20 +632,86 @@ function normalizeCreatorPayoutMethod(method) {
 function validatePayoutMethodStrict(method) {
   if (!method || !method.isConfigured) return;
 
+  if (!method.accountTitle || hasMinTrimmedLength(method.accountTitle, 2) === false) {
+    throw new Error('accountTitle is required for configured payout method.');
+  }
+
   if (method.methodType === 'BANK_TRANSFER') {
-    if (!method.bankName || method.bankName.length < 2) {
+    if (!method.bankName || hasMinTrimmedLength(method.bankName, 2) === false) {
       throw new Error('bankName is required for BANK_TRANSFER payout method.');
     }
     if (!method.ibanOrAccount || method.ibanOrAccount.length < 6) {
       throw new Error('ibanOrAccount is required for BANK_TRANSFER payout method.');
     }
-  } else {
+    if (method.ibanOrAccount.startsWith('PK') && !ibanPattern.test(method.ibanOrAccount)) {
+      throw new Error('Invalid Pakistani IBAN format.');
+    }
+  } else if (method.methodType === 'JAZZCASH' || method.methodType === 'EASYPAISA') {
     if (!pkMobilePattern.test(method.mobileAccount || '')) {
       throw new Error(
-        'Valid Pakistani mobile account (03XXXXXXXXX) is required for JAZZCASH/EASYPAISA.'
+        `Valid Pakistani mobile account (03XXXXXXXXX) is required for ${method.methodType}.`
       );
     }
+  } else {
+    throw new Error(`Unsupported payout method type: ${method.methodType}`);
   }
+}
+
+function assertFinancialBalanceIntegrity(creator) {
+  const buckets = [
+    creator.pendingBalance,
+    creator.earningsBalance,
+    creator.payoutLockedBalance,
+    creator.refundHoldBalance,
+    creator.platformAdjustmentBalance
+  ];
+  if (!buckets.every(isSafeInteger)) {
+    throw new Error('Financial balance integrity failed: non-safe integer detected.');
+  }
+  if (
+    creator.pendingBalance < 0 ||
+    creator.earningsBalance < 0 ||
+    creator.payoutLockedBalance < 0 ||
+    creator.refundHoldBalance < 0
+  ) {
+    throw new Error('Financial balance integrity failed: negative restricted balance.');
+  }
+}
+
+function buildPayoutAuditEntry({
+  previousMethod = null,
+  nextMethod = null,
+  actorId = null,
+  actorRole = 'CREATOR',
+  reason = 'Payout method updated'
+}) {
+  const prev = previousMethod ? normalizeCreatorPayoutMethod(previousMethod) : null;
+  const next = nextMethod ? normalizeCreatorPayoutMethod(nextMethod) : null;
+
+  return {
+    changedAt: new Date(),
+    changedBy: actorId || null,
+    actorRole,
+    reason: stripControlCharacters(reason).slice(0, 240),
+    previousMethod: prev
+      ? {
+          methodType: prev.methodType,
+          accountTitle: prev.accountTitle,
+          mobileAccount: prev.mobileAccount,
+          bankName: prev.bankName,
+          ibanOrAccount: prev.ibanOrAccount
+        }
+      : null,
+    newMethod: next
+      ? {
+          methodType: next.methodType,
+          accountTitle: next.accountTitle,
+          mobileAccount: next.mobileAccount,
+          bankName: next.bankName,
+          ibanOrAccount: next.ibanOrAccount
+        }
+      : null
+  };
 }
 
 function getUpdatePaths(update) {
@@ -498,7 +809,7 @@ function normalizeAddressReplacement(update) {
 }
 
 // --------------------------------------------------
-// 2. Nested Schemas
+// 3. Nested Schemas
 // --------------------------------------------------
 
 const customerAddressSchema = new mongoose.Schema(
@@ -612,6 +923,45 @@ const creatorSubscriptionSchema = new mongoose.Schema(
     autoRenew: {
       type: Boolean,
       default: false
+    },
+    paymentReference: {
+      type: String,
+      trim: true,
+      maxlength: 120,
+      default: 'FREE-TIER'
+    },
+    paymentVerified: {
+      type: Boolean,
+      default: true
+    },
+    paymentVerifiedAt: {
+      type: Date,
+      default: Date.now
+    },
+    paymentVerifiedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      default: null
+    },
+    maxProducts: {
+      type: Number,
+      default: 10,
+      validate: {
+        validator: (v) => v === null || isSafeInteger(v),
+        message: 'maxProducts must be a safe integer or null.'
+      }
+    },
+    activeProductCount: {
+      type: Number,
+      default: 0,
+      min: 0,
+      validate: {
+        validator: isSafeInteger,
+        message: 'activeProductCount must be a safe integer.'
+      }
+    },
+    lastRenewedAt: {
+      type: Date,
+      default: null
     }
   },
   {
@@ -667,8 +1017,45 @@ const creatorPayoutMethodSchema = new mongoose.Schema(
   }
 );
 
+const payoutMethodAuditSchema = new mongoose.Schema(
+  {
+    changedAt: {
+      type: Date,
+      default: Date.now,
+      required: true
+    },
+    changedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      default: null
+    },
+    actorRole: {
+      type: String,
+      enum: RECIPIENT_ROLES,
+      default: 'CREATOR'
+    },
+    reason: {
+      type: String,
+      trim: true,
+      maxlength: 240,
+      default: ''
+    },
+    previousMethod: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null
+    },
+    newMethod: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null
+    }
+  },
+  {
+    _id: true,
+    strict: 'throw'
+  }
+);
+
 // --------------------------------------------------
-// 3. Creator & Customer Schemas
+// 4. Creator, Customer & Notification Schemas
 // --------------------------------------------------
 
 const creatorSchema = new mongoose.Schema(
@@ -700,6 +1087,21 @@ const creatorSchema = new mongoose.Schema(
       validate: {
         validator: (val) => hasMinTrimmedLength(val, 2),
         message: 'Store name must contain at least 2 characters.'
+      }
+    },
+    storeDescription: {
+      type: String,
+      trim: true,
+      maxlength: 500,
+      default: ''
+    },
+    storeLogoUrl: {
+      type: String,
+      trim: true,
+      default: '',
+      validate: {
+        validator: validUrl,
+        message: 'Invalid storeLogoUrl.'
       }
     },
     ownerName: {
@@ -751,6 +1153,12 @@ const creatorSchema = new mongoose.Schema(
       enum: ['Pending', 'Active', 'Suspended', 'Banned'],
       default: 'Pending'
     },
+    statusReason: {
+      type: String,
+      trim: true,
+      maxlength: 300,
+      default: ''
+    },
     isVerified: {
       type: Boolean,
       default: false
@@ -762,6 +1170,10 @@ const creatorSchema = new mongoose.Schema(
     payoutMethod: {
       type: creatorPayoutMethodSchema,
       default: () => ({})
+    },
+    payoutMethodAudit: {
+      type: [payoutMethodAuditSchema],
+      default: []
     },
     // All balances are stored as safe integer minor currency units (paisa for PKR).
     pendingBalance: {
@@ -791,6 +1203,15 @@ const creatorSchema = new mongoose.Schema(
         message: 'payoutLockedBalance must be a safe integer.'
       }
     },
+    refundHoldBalance: {
+      type: Number,
+      default: 0,
+      min: 0,
+      validate: {
+        validator: isSafeInteger,
+        message: 'refundHoldBalance must be a safe integer.'
+      }
+    },
     platformAdjustmentBalance: {
       type: Number,
       default: 0,
@@ -814,6 +1235,10 @@ const creatorSchema = new mongoose.Schema(
       select: false
     },
     lastLoginAt: {
+      type: Date,
+      default: null
+    },
+    lastPasswordChangedAt: {
       type: Date,
       default: null
     },
@@ -896,6 +1321,12 @@ const customerSchema = new mongoose.Schema(
       enum: ['Active', 'Suspended', 'Banned'],
       default: 'Active'
     },
+    statusReason: {
+      type: String,
+      trim: true,
+      maxlength: 300,
+      default: ''
+    },
     tokenVersion: {
       type: Number,
       default: 0,
@@ -914,6 +1345,10 @@ const customerSchema = new mongoose.Schema(
       type: Date,
       default: null
     },
+    lastPasswordChangedAt: {
+      type: Date,
+      default: null
+    },
     isDeleted: {
       type: Boolean,
       default: false
@@ -929,8 +1364,66 @@ const customerSchema = new mongoose.Schema(
   }
 );
 
+const notificationSchema = new mongoose.Schema(
+  {
+    tenantId: {
+      type: String,
+      required: true,
+      default: 'default-tenant',
+      trim: true,
+      minlength: 1,
+      maxlength: 64,
+      set: normalizeTenantId
+    },
+    recipientId: {
+      type: mongoose.Schema.Types.ObjectId,
+      required: true
+    },
+    recipientRole: {
+      type: String,
+      enum: RECIPIENT_ROLES,
+      required: true
+    },
+    type: {
+      type: String,
+      enum: NOTIFICATION_TYPES,
+      required: true
+    },
+    title: {
+      type: String,
+      required: true,
+      trim: true,
+      minlength: 2,
+      maxlength: 160
+    },
+    message: {
+      type: String,
+      required: true,
+      trim: true,
+      minlength: 2,
+      maxlength: 1000
+    },
+    metadata: {
+      type: mongoose.Schema.Types.Mixed,
+      default: {}
+    },
+    isRead: {
+      type: Boolean,
+      default: false
+    },
+    readAt: {
+      type: Date,
+      default: null
+    }
+  },
+  {
+    timestamps: true,
+    strict: 'throw'
+  }
+);
+
 // --------------------------------------------------
-// 4. Document & Query Hooks
+// 5. Document & Query Hooks
 // --------------------------------------------------
 
 creatorSchema.pre('validate', async function () {
@@ -942,13 +1435,46 @@ creatorSchema.pre('validate', async function () {
   if (typeof this.storeName === 'string') {
     this.storeName = stripControlCharacters(this.storeName);
   }
+  if (typeof this.storeDescription === 'string') {
+    this.storeDescription = stripControlCharacters(this.storeDescription);
+  }
   if (typeof this.ownerName === 'string') {
     this.ownerName = stripControlCharacters(this.ownerName);
   }
+  if (typeof this.statusReason === 'string') {
+    this.statusReason = stripControlCharacters(this.statusReason);
+  }
+
+  assertFinancialBalanceIntegrity(this);
 
   this.subscription = normalizeCreatorSubscription(this.subscription);
+  validateSubscriptionStrict(this.subscription);
+
+  const prevPayout = this.isNew
+    ? null
+    : normalizeCreatorPayoutMethod(this._originalPayoutMethod || this.payoutMethod);
   this.payoutMethod = normalizeCreatorPayoutMethod(this.payoutMethod);
   validatePayoutMethodStrict(this.payoutMethod);
+
+  if (
+    !this.isNew &&
+    this.isModified('payoutMethod') &&
+    JSON.stringify(prevPayout) !== JSON.stringify(this.payoutMethod)
+  ) {
+    this.payoutMethodAudit.push(
+      buildPayoutAuditEntry({
+        previousMethod: prevPayout,
+        nextMethod: this.payoutMethod,
+        actorId: this._auditActorId || this._id,
+        actorRole: this._auditActorRole || 'CREATOR',
+        reason: this._auditReason || 'Payout method updated'
+      })
+    );
+  }
+});
+
+creatorSchema.post('init', function (doc) {
+  doc._originalPayoutMethod = normalizeCreatorPayoutMethod(doc.payoutMethod);
 });
 
 creatorSchema.pre('save', async function () {
@@ -961,6 +1487,7 @@ creatorSchema.pre('save', async function () {
 
   if (this.isDeleted && !this.deletedAt) {
     this.deletedAt = new Date();
+    this.isVerified = false;
   } else if (!this.isDeleted) {
     this.deletedAt = null;
   }
@@ -974,6 +1501,9 @@ customerSchema.pre('validate', async function () {
 
   if (typeof this.fullName === 'string') {
     this.fullName = stripControlCharacters(this.fullName);
+  }
+  if (typeof this.statusReason === 'string') {
+    this.statusReason = stripControlCharacters(this.statusReason);
   }
 
   this.addresses = normalizeDefaultAddresses(this.addresses);
@@ -990,6 +1520,17 @@ customerSchema.pre('save', async function () {
     this.deletedAt = new Date();
   } else if (!this.isDeleted) {
     this.deletedAt = null;
+  }
+});
+
+notificationSchema.pre('validate', async function () {
+  this.tenantId = normalizeTenantId(this.tenantId || 'default-tenant');
+  this.title = stripControlCharacters(this.title || '');
+  this.message = stripControlCharacters(this.message || '');
+  if (this.isRead && !this.readAt) {
+    this.readAt = new Date();
+  } else if (!this.isRead) {
+    this.readAt = null;
   }
 });
 
@@ -1027,6 +1568,7 @@ function createSafeQueryUpdateMiddleware(protectedFields, isCustomer) {
     if (!isCustomer) {
       if (setObj.subscription) {
         setObj.subscription = normalizeCreatorSubscription(setObj.subscription);
+        validateSubscriptionStrict(setObj.subscription);
       }
       if (setObj.payoutMethod) {
         setObj.payoutMethod = normalizeCreatorPayoutMethod(setObj.payoutMethod);
@@ -1089,8 +1631,810 @@ customerSchema.pre('updateMany', async function () {
 });
 
 // --------------------------------------------------
-// 5. Relationship & Ledger Sync Helpers
+// 6. Auth, Lifecycle, Subscription, Wallet & Notification Services
 // --------------------------------------------------
+
+async function createNotification({
+  tenantId = 'default-tenant',
+  recipientId,
+  recipientRole,
+  type,
+  title,
+  message,
+  metadata = {},
+  session = null
+}) {
+  if (!recipientId || !mongoose.Types.ObjectId.isValid(String(recipientId))) {
+    throw new Error('Valid recipientId is required for notification.');
+  }
+  if (!RECIPIENT_ROLES.includes(recipientRole)) {
+    throw new Error(`Invalid recipientRole: ${recipientRole}`);
+  }
+  if (!NOTIFICATION_TYPES.includes(type)) {
+    throw new Error(`Invalid notification type: ${type}`);
+  }
+
+  const NotificationModel = mongoose.model('Notification');
+  const doc = new NotificationModel({
+    tenantId: normalizeTenantId(tenantId),
+    recipientId,
+    recipientRole,
+    type,
+    title,
+    message,
+    metadata
+  });
+
+  return session ? doc.save({ session }) : doc.save();
+}
+
+async function notifyAdminsAndSuperAdmins({
+  tenantId = 'default-tenant',
+  type,
+  title,
+  message,
+  metadata = {},
+  session = null
+}) {
+  const CreatorModel = mongoose.model('Creator');
+  const normalizedTenant = normalizeTenantId(tenantId);
+  const query = CreatorModel.find({
+    tenantId: normalizedTenant,
+    role: { $in: ['ADMIN', 'SUPER_ADMIN'] },
+    isDeleted: false,
+    accountStatus: 'Active'
+  }).select('_id role');
+
+  if (session) query.session(session);
+  const staff = await query;
+
+  const created = [];
+  for (const admin of staff) {
+    const n = await createNotification({
+      tenantId: normalizedTenant,
+      recipientId: admin._id,
+      recipientRole: admin.role,
+      type,
+      title,
+      message,
+      metadata,
+      session
+    });
+    created.push(n);
+  }
+  return created;
+}
+
+async function markNotificationAsRead({
+  tenantId = 'default-tenant',
+  notificationId,
+  actorId,
+  actorRole
+}) {
+  if (!mongoose.Types.ObjectId.isValid(String(notificationId))) {
+    throw new Error('Invalid notificationId.');
+  }
+  if (!actorId || !mongoose.Types.ObjectId.isValid(String(actorId))) {
+    throw new Error('Valid actorId is required.');
+  }
+  if (!RECIPIENT_ROLES.includes(actorRole)) {
+    throw new Error('Invalid actorRole.');
+  }
+
+  const NotificationModel = mongoose.model('Notification');
+  const notification = await NotificationModel.findOne({
+    _id: notificationId,
+    tenantId: normalizeTenantId(tenantId)
+  });
+
+  if (!notification) {
+    throw new Error('Notification not found.');
+  }
+
+  const isOwner =
+    String(notification.recipientId) === String(actorId) &&
+    notification.recipientRole === actorRole;
+
+  if (!isOwner && actorRole !== 'SUPER_ADMIN') {
+    throw new Error('Access denied: notification does not belong to this recipient.');
+  }
+
+  if (!notification.isRead) {
+    notification.isRead = true;
+    notification.readAt = new Date();
+    await notification.save();
+  }
+
+  return notification;
+}
+
+async function getUnreadNotificationsCount({
+  tenantId = 'default-tenant',
+  recipientId,
+  recipientRole
+}) {
+  if (!recipientId || !mongoose.Types.ObjectId.isValid(String(recipientId))) {
+    throw new Error('Valid recipientId is required.');
+  }
+  const NotificationModel = mongoose.model('Notification');
+  return NotificationModel.countDocuments({
+    tenantId: normalizeTenantId(tenantId),
+    recipientId,
+    recipientRole,
+    isRead: false
+  });
+}
+
+async function registerCreator({
+  tenantId = 'default-tenant',
+  storeSlug,
+  storeName,
+  storeDescription = '',
+  storeLogoUrl = '',
+  ownerName,
+  email,
+  phone,
+  passwordHash,
+  session = null
+}) {
+  validateCreatorSignupPayload({
+    storeSlug,
+    storeName,
+    ownerName,
+    email,
+    phone
+  });
+  if (!isBcryptHash(passwordHash)) {
+    throw new Error('Valid bcrypt passwordHash is required.');
+  }
+
+  const CreatorModel = mongoose.model('Creator');
+  const doc = new CreatorModel({
+    tenantId: normalizeTenantId(tenantId),
+    storeSlug,
+    storeName,
+    storeDescription,
+    storeLogoUrl,
+    ownerName,
+    email,
+    phone,
+    passwordHash,
+    role: 'CREATOR',
+    accountStatus: 'Pending',
+    isVerified: false
+  });
+
+  await (session ? doc.save({ session }) : doc.save());
+
+  await createNotification({
+    tenantId: doc.tenantId,
+    recipientId: doc._id,
+    recipientRole: 'CREATOR',
+    type: 'CREATOR_SIGNUP',
+    title: 'Creator Account Created',
+    message: `Welcome ${doc.ownerName}! Storefront "${doc.storeName}" is pending verification.`,
+    metadata: { storeSlug: doc.storeSlug },
+    session
+  });
+
+  await notifyAdminsAndSuperAdmins({
+    tenantId: doc.tenantId,
+    type: 'CREATOR_SIGNUP',
+    title: 'New Creator Registration',
+    message: `Creator "${doc.storeName}" (${doc.email}) signed up.`,
+    metadata: { creatorId: doc._id, storeSlug: doc.storeSlug },
+    session
+  });
+
+  return doc;
+}
+
+async function registerCustomer({
+  tenantId = 'default-tenant',
+  fullName,
+  email,
+  phone,
+  passwordHash,
+  addresses = [],
+  session = null
+}) {
+  validateCustomerSignupPayload({ fullName, email, phone, addresses });
+  if (!isBcryptHash(passwordHash)) {
+    throw new Error('Valid bcrypt passwordHash is required.');
+  }
+
+  const CustomerModel = mongoose.model('Customer');
+  const doc = new CustomerModel({
+    tenantId: normalizeTenantId(tenantId),
+    fullName,
+    email,
+    phone,
+    passwordHash,
+    addresses,
+    accountStatus: 'Active'
+  });
+
+  await (session ? doc.save({ session }) : doc.save());
+
+  await createNotification({
+    tenantId: doc.tenantId,
+    recipientId: doc._id,
+    recipientRole: 'CUSTOMER',
+    type: 'CUSTOMER_SIGNUP',
+    title: 'Welcome to the Storefront',
+    message: `Hello ${doc.fullName}, your customer account is active.`,
+    session
+  });
+
+  return doc;
+}
+
+async function authenticateAccount({
+  modelName,
+  defaultRole,
+  tenantId = 'default-tenant',
+  email,
+  password,
+  verifyPasswordFn,
+  session = null
+}) {
+  const normalizedEmail = assertValidCredentialsInput({ email, password });
+  if (typeof verifyPasswordFn !== 'function') {
+    throw new Error('verifyPasswordFn is required for authentication.');
+  }
+
+  const Model = mongoose.model(modelName);
+  const query = Model.findOne({
+    tenantId: normalizeTenantId(tenantId),
+    email: normalizedEmail
+  }).select('+passwordHash +refreshTokenJti');
+
+  if (session) query.session(session);
+  const account = await query;
+
+  if (!account || account.isDeleted) {
+    throw new Error('Invalid credentials.');
+  }
+
+  const role = account.role || defaultRole;
+  const securityAlertType =
+    defaultRole === 'CUSTOMER' ? 'CUSTOMER_SECURITY_ALERT' : 'LOGIN_SECURITY_ALERT';
+
+  if (account.accountStatus === 'Suspended' || account.accountStatus === 'Banned') {
+    await createNotification({
+      tenantId: account.tenantId,
+      recipientId: account._id,
+      recipientRole: role,
+      type: securityAlertType,
+      title: 'Blocked Login Attempt',
+      message: `A sign-in attempt was blocked because your account status is ${account.accountStatus}.`,
+      session
+    });
+    throw new Error(`Account is ${account.accountStatus}.`);
+  }
+
+  const valid = await verifyPasswordFn(password, account.passwordHash);
+  if (!valid) {
+    await createNotification({
+      tenantId: account.tenantId,
+      recipientId: account._id,
+      recipientRole: role,
+      type: securityAlertType,
+      title: 'Failed Sign-In Attempt',
+      message: 'An unsuccessful sign-in attempt occurred on your account.',
+      session
+    });
+    throw new Error('Invalid credentials.');
+  }
+
+  const jti = issueSessionJti();
+  account.lastLoginAt = new Date();
+  account.refreshTokenJti = jti;
+  await (session ? account.save({ session }) : account.save());
+
+  return { account, sessionJti: jti };
+}
+
+async function authenticateCreator(params) {
+  const { account, sessionJti } = await authenticateAccount({
+    ...params,
+    modelName: 'Creator',
+    defaultRole: 'CREATOR'
+  });
+  return { creator: account, sessionJti };
+}
+
+async function authenticateCustomer(params) {
+  const { account, sessionJti } = await authenticateAccount({
+    ...params,
+    modelName: 'Customer',
+    defaultRole: 'CUSTOMER'
+  });
+  return { customer: account, sessionJti };
+}
+
+async function resetAccountPassword({
+  modelType,
+  tenantId = 'default-tenant',
+  userId,
+  newPasswordHash,
+  session = null
+}) {
+  if (!isBcryptHash(newPasswordHash)) {
+    throw new Error('newPasswordHash must be a valid bcrypt hash.');
+  }
+  const isCustomer = modelType === 'CUSTOMER';
+  const Model = mongoose.model(isCustomer ? 'Customer' : 'Creator');
+  const updated = await Model.findOneAndUpdate(
+    { _id: userId, tenantId: normalizeTenantId(tenantId), isDeleted: false },
+    {
+      $set: {
+        passwordHash: newPasswordHash,
+        lastPasswordChangedAt: new Date(),
+        refreshTokenJti: null
+      },
+      $inc: { tokenVersion: 1 }
+    },
+    {
+      new: true,
+      runValidators: true,
+      allowSensitiveUpdate: true,
+      ...(session ? { session } : {})
+    }
+  );
+  if (!updated) {
+    throw new Error('Account not found or deleted.');
+  }
+
+  await createNotification({
+    tenantId: updated.tenantId,
+    recipientId: updated._id,
+    recipientRole: isCustomer ? 'CUSTOMER' : updated.role,
+    type: 'PASSWORD_RESET',
+    title: 'Password Changed',
+    message: 'Your password was updated and previous active sessions were revoked.',
+    session
+  });
+
+  return updated;
+}
+
+async function updateSafeProfile({
+  modelType,
+  tenantId = 'default-tenant',
+  userId,
+  updates = {},
+  session = null
+}) {
+  const isCustomer = modelType === 'CUSTOMER';
+  const Model = mongoose.model(isCustomer ? 'Customer' : 'Creator');
+  const blocked = isCustomer
+    ? [...CUSTOMER_IMMUTABLE_PROFILE_FIELDS, ...CUSTOMER_PROTECTED_FIELDS]
+    : [...CREATOR_IMMUTABLE_PROFILE_FIELDS, ...CREATOR_PROTECTED_FIELDS];
+
+  const cleanUpdates = {};
+  for (const [key, val] of Object.entries(updates || {})) {
+    if (blocked.includes(key) || key === 'payoutMethod' || key === 'addresses') {
+      continue;
+    }
+    cleanUpdates[key] = val;
+  }
+
+  const updated = await Model.findOneAndUpdate(
+    { _id: userId, tenantId: normalizeTenantId(tenantId), isDeleted: false },
+    { $set: cleanUpdates },
+    {
+      new: true,
+      runValidators: true,
+      ...(session ? { session } : {})
+    }
+  );
+
+  if (!updated) {
+    throw new Error('Account not found or deleted.');
+  }
+
+  await createNotification({
+    tenantId: updated.tenantId,
+    recipientId: updated._id,
+    recipientRole: isCustomer ? 'CUSTOMER' : updated.role,
+    type: 'PROFILE_CHANGED',
+    title: 'Account Profile Updated',
+    message: 'Your profile details were successfully updated.',
+    metadata: { updatedFields: Object.keys(cleanUpdates) },
+    session
+  });
+
+  return updated;
+}
+
+async function softDeleteCustomerAccount({
+  tenantId = 'default-tenant',
+  customerId,
+  reason = 'Customer requested account deletion',
+  session = null
+}) {
+  const CustomerModel = mongoose.model('Customer');
+  const q = CustomerModel.findOne({
+    _id: customerId,
+    tenantId: normalizeTenantId(tenantId)
+  });
+  if (session) q.session(session);
+  const customer = await q;
+  if (!customer) throw new Error('Customer not found.');
+
+  customer.isDeleted = true;
+  customer.deletedAt = new Date();
+  customer.statusReason = stripControlCharacters(reason).slice(0, 300);
+  customer.tokenVersion += 1;
+  customer.refreshTokenJti = null;
+
+  await (session ? customer.save({ session }) : customer.save());
+
+  await createNotification({
+    tenantId: customer.tenantId,
+    recipientId: customer._id,
+    recipientRole: 'CUSTOMER',
+    type: 'CUSTOMER_SECURITY_ALERT',
+    title: 'Account Deactivated',
+    message: 'Your customer account has been soft-deleted and active sessions have been closed.',
+    session
+  });
+
+  return customer;
+}
+
+async function revokeUserSession({
+  modelType,
+  tenantId = 'default-tenant',
+  userId,
+  session = null
+}) {
+  const Model = mongoose.model(modelType === 'CUSTOMER' ? 'Customer' : 'Creator');
+  const updated = await Model.findOneAndUpdate(
+    { _id: userId, tenantId: normalizeTenantId(tenantId) },
+    {
+      $inc: { tokenVersion: 1 },
+      $set: { refreshTokenJti: null }
+    },
+    {
+      new: true,
+      runValidators: true,
+      allowSensitiveUpdate: true,
+      ...(session ? { session } : {})
+    }
+  );
+  if (!updated) {
+    throw new Error('Account not found for session revocation.');
+  }
+  return updated;
+}
+
+async function setCreatorAccountStatus({
+  tenantId = 'default-tenant',
+  creatorId,
+  nextStatus,
+  reason = '',
+  actorId = null,
+  actorRole = 'ADMIN',
+  session = null
+}) {
+  if (!['Pending', 'Active', 'Suspended', 'Banned'].includes(nextStatus)) {
+    throw new Error(`Invalid creator status: ${nextStatus}`);
+  }
+  if (!['ADMIN', 'SUPER_ADMIN'].includes(actorRole)) {
+    throw new Error('Only ADMIN or SUPER_ADMIN can change creator status.');
+  }
+
+  const CreatorModel = mongoose.model('Creator');
+  const q = CreatorModel.findOne({
+    _id: creatorId,
+    tenantId: normalizeTenantId(tenantId)
+  });
+  if (session) q.session(session);
+  const creator = await q;
+  if (!creator) throw new Error('Creator not found.');
+
+  const prevStatus = creator.accountStatus;
+  creator.accountStatus = nextStatus;
+  creator.statusReason = stripControlCharacters(reason).slice(0, 300);
+
+  if (nextStatus === 'Suspended' || nextStatus === 'Banned') {
+    creator.isVerified = false;
+    creator.tokenVersion += 1;
+    creator.refreshTokenJti = null;
+  }
+
+  await (session ? creator.save({ session }) : creator.save());
+
+  if (nextStatus === 'Suspended' || nextStatus === 'Banned') {
+    await createNotification({
+      tenantId: creator.tenantId,
+      recipientId: creator._id,
+      recipientRole: creator.role,
+      type: 'CREATOR_SUSPENDED',
+      title: `Account ${nextStatus}`,
+      message:
+        creator.statusReason ||
+        `Your creator account has been marked as ${nextStatus}. Active sessions have been revoked.`,
+      metadata: { previousStatus: prevStatus, nextStatus, actorId },
+      session
+    });
+  } else if (prevStatus !== 'Active' && nextStatus === 'Active') {
+    await createNotification({
+      tenantId: creator.tenantId,
+      recipientId: creator._id,
+      recipientRole: creator.role,
+      type: 'CREATOR_RESTORED',
+      title: 'Creator Account Restored',
+      message: 'Your creator account is now Active.',
+      metadata: { previousStatus: prevStatus, nextStatus, actorId },
+      session
+    });
+  }
+
+  return creator;
+}
+
+async function verifyCreatorAccount({
+  tenantId = 'default-tenant',
+  creatorId,
+  actorId = null,
+  actorRole = 'ADMIN',
+  session = null
+}) {
+  if (!['ADMIN', 'SUPER_ADMIN'].includes(actorRole)) {
+    throw new Error('Only ADMIN or SUPER_ADMIN can verify a creator.');
+  }
+
+  const CreatorModel = mongoose.model('Creator');
+  const q = CreatorModel.findOne({
+    _id: creatorId,
+    tenantId: normalizeTenantId(tenantId)
+  });
+  if (session) q.session(session);
+  const creator = await q;
+  if (!creator) throw new Error('Creator not found.');
+
+  if (creator.accountStatus === 'Suspended' || creator.accountStatus === 'Banned') {
+    throw new Error('Cannot verify a Suspended or Banned creator.');
+  }
+
+  creator.isVerified = true;
+  if (creator.accountStatus === 'Pending') {
+    creator.accountStatus = 'Active';
+  }
+  await (session ? creator.save({ session }) : creator.save());
+
+  await createNotification({
+    tenantId: creator.tenantId,
+    recipientId: creator._id,
+    recipientRole: creator.role,
+    type: 'CREATOR_VERIFIED',
+    title: 'Creator Account Verified',
+    message: 'Congratulations! Your creator profile and storefront have been verified.',
+    metadata: { verifiedBy: actorId },
+    session
+  });
+
+  return creator;
+}
+
+async function activateOrRenewCreatorSubscription({
+  tenantId = 'default-tenant',
+  creatorId,
+  planCode,
+  paymentReference,
+  paymentVerified = false,
+  autoRenew = false,
+  actorId = null,
+  actorRole = 'CREATOR',
+  isRenewal = false,
+  session = null
+}) {
+  const plan = getPlanConfig(planCode);
+  const cleanRef = stripControlCharacters(paymentReference || '');
+
+  if (plan.code !== 'FREE' && cleanRef.length < 4) {
+    throw new Error('Valid paymentReference is required for paid subscription plans.');
+  }
+  if (plan.code !== 'FREE' && !paymentVerified) {
+    throw new Error('Subscription payment must be verified before activation.');
+  }
+
+  const CreatorModel = mongoose.model('Creator');
+  const q = CreatorModel.findOne({
+    _id: creatorId,
+    tenantId: normalizeTenantId(tenantId)
+  });
+  if (session) q.session(session);
+  const creator = await q;
+  if (!creator) throw new Error('Creator not found.');
+
+  const now = new Date();
+  const currentSub = normalizeCreatorSubscription(creator.subscription, now);
+
+  if (
+    plan.maxProducts !== null &&
+    (currentSub.activeProductCount || 0) > plan.maxProducts
+  ) {
+    throw new Error(
+      `Cannot switch to ${plan.code}: active products (${currentSub.activeProductCount}) exceed plan limit (${plan.maxProducts}).`
+    );
+  }
+
+  const baseStart =
+    isRenewal &&
+    currentSub.planCode === plan.code &&
+    currentSub.expiresAt &&
+    new Date(currentSub.expiresAt) > now
+      ? new Date(currentSub.expiresAt)
+      : now;
+
+  const expiresAt =
+    plan.code === 'FREE' || !plan.durationDays
+      ? null
+      : new Date(baseStart.getTime() + plan.durationDays * 24 * 60 * 60 * 1000);
+
+  creator.subscription = {
+    planCode: plan.code,
+    status: 'ACTIVE',
+    startedAt: isRenewal && currentSub.planCode === plan.code ? currentSub.startedAt : now,
+    expiresAt,
+    autoRenew: plan.code === 'FREE' ? false : Boolean(autoRenew),
+    paymentReference: plan.code === 'FREE' ? 'FREE-TIER' : cleanRef,
+    paymentVerified: true,
+    paymentVerifiedAt: now,
+    paymentVerifiedBy: actorId || null,
+    maxProducts: plan.maxProducts,
+    activeProductCount: currentSub.activeProductCount || 0,
+    lastRenewedAt: isRenewal ? now : currentSub.lastRenewedAt
+  };
+
+  await (session ? creator.save({ session }) : creator.save());
+
+  await createNotification({
+    tenantId: creator.tenantId,
+    recipientId: creator._id,
+    recipientRole: creator.role,
+    type: isRenewal ? 'SUBSCRIPTION_RENEWED' : 'SUBSCRIPTION_ACTIVATED',
+    title: isRenewal
+      ? `Subscription Renewed (${plan.code})`
+      : `Subscription Activated (${plan.code})`,
+    message:
+      plan.code === 'FREE'
+        ? 'Your account is now on the FREE plan.'
+        : `Your ${plan.code} plan is active (Ref: ${cleanRef}) until ${expiresAt.toISOString()}.`,
+    metadata: {
+      planCode: plan.code,
+      paymentReference: creator.subscription.paymentReference,
+      expiresAt,
+      actorId,
+      actorRole
+    },
+    session
+  });
+
+  return creator;
+}
+
+async function checkAndNotifySubscriptionLifecycle({
+  tenantId = 'default-tenant',
+  creatorId,
+  expiringWindowDays = 3,
+  now = new Date(),
+  session = null
+}) {
+  const CreatorModel = mongoose.model('Creator');
+  const q = CreatorModel.findOne({
+    _id: creatorId,
+    tenantId: normalizeTenantId(tenantId)
+  });
+  if (session) q.session(session);
+  const creator = await q;
+  if (!creator) throw new Error('Creator not found.');
+
+  const sub = normalizeCreatorSubscription(creator.subscription, now);
+  if (sub.planCode === 'FREE' || !sub.expiresAt) {
+    return { creator, state: 'FREE' };
+  }
+
+  const msRemaining = new Date(sub.expiresAt).getTime() - now.getTime();
+  const windowMs = expiringWindowDays * 24 * 60 * 60 * 1000;
+
+  if (msRemaining <= 0 && !sub.autoRenew) {
+    creator.subscription = { ...sub, status: 'EXPIRED' };
+    await (session ? creator.save({ session }) : creator.save());
+    await createNotification({
+      tenantId: creator.tenantId,
+      recipientId: creator._id,
+      recipientRole: creator.role,
+      type: 'SUBSCRIPTION_EXPIRED',
+      title: 'Subscription Expired',
+      message: `Your ${sub.planCode} plan has expired. Renew to restore full quotas.`,
+      metadata: { planCode: sub.planCode, expiresAt: sub.expiresAt },
+      session
+    });
+    return { creator, state: 'EXPIRED' };
+  }
+
+  if (msRemaining > 0 && msRemaining <= windowMs) {
+    await createNotification({
+      tenantId: creator.tenantId,
+      recipientId: creator._id,
+      recipientRole: creator.role,
+      type: 'SUBSCRIPTION_EXPIRING',
+      title: 'Subscription Expiring Soon',
+      message: `Your ${sub.planCode} plan will expire on ${new Date(sub.expiresAt).toISOString()}.`,
+      metadata: { planCode: sub.planCode, expiresAt: sub.expiresAt },
+      session
+    });
+    return { creator, state: 'EXPIRING' };
+  }
+
+  return { creator, state: 'ACTIVE' };
+}
+
+async function updateCreatorPayoutMethodWithAudit({
+  tenantId = 'default-tenant',
+  creatorId,
+  payoutMethodInput,
+  reason = 'Payout method updated',
+  actorId = null,
+  actorRole = 'CREATOR',
+  session = null
+}) {
+  const CreatorModel = mongoose.model('Creator');
+  const q = CreatorModel.findOne({
+    _id: creatorId,
+    tenantId: normalizeTenantId(tenantId)
+  });
+  if (session) q.session(session);
+  const creator = await q;
+  if (!creator) throw new Error('Creator not found.');
+
+  const previous = normalizeCreatorPayoutMethod(creator.payoutMethod);
+  const next = normalizeCreatorPayoutMethod({
+    ...payoutMethodInput,
+    isConfigured: true
+  });
+  validatePayoutMethodStrict(next);
+
+  creator._auditActorId = actorId || creator._id;
+  creator._auditActorRole = actorRole;
+  creator._auditReason = reason;
+  creator.payoutMethod = next;
+
+  await (session ? creator.save({ session }) : creator.save());
+
+  await createNotification({
+    tenantId: creator.tenantId,
+    recipientId: creator._id,
+    recipientRole: creator.role,
+    type: 'PAYOUT_METHOD_CHANGED',
+    title: 'Payout Method Updated',
+    message: `Your payout method was changed from ${previous.methodType} to ${next.methodType}.`,
+    metadata: {
+      previousMethodType: previous.methodType,
+      newMethodType: next.methodType,
+      reason,
+      actorId,
+      actorRole
+    },
+    session
+  });
+
+  await notifyAdminsAndSuperAdmins({
+    tenantId: creator.tenantId,
+    type: 'PAYOUT_METHOD_CHANGED',
+    title: 'Creator Payout Method Changed',
+    message: `Creator ${creator.storeSlug} updated payout method to ${next.methodType}.`,
+    metadata: { creatorId: creator._id, storeSlug: creator.storeSlug, actorId },
+    session
+  });
+
+  return creator;
+}
 
 /**
  * Ensures both customer and creator accounts are active and not soft-deleted before checkout.
@@ -1126,7 +2470,7 @@ async function assertActiveCustomerAndCreator({
 }
 
 /**
- * Synchronizes Creator balance buckets with SettlementLedger entries when available.
+ * Synchronizes Creator balance buckets (including refundHoldBalance) with SettlementLedger entries.
  * Deltas are safe integers in minor units (paisa).
  */
 async function syncCreatorBalancesWithLedger({
@@ -1145,10 +2489,17 @@ async function syncCreatorBalancesWithLedger({
   const pendingDelta = deltas.pendingBalanceDelta || 0;
   const earningsDelta = deltas.earningsBalanceDelta || 0;
   const lockedDelta = deltas.payoutLockedBalanceDelta || 0;
+  const refundHoldDelta = deltas.refundHoldBalanceDelta || 0;
   const adjustmentDelta = deltas.platformAdjustmentBalanceDelta || 0;
 
   if (
-    ![pendingDelta, earningsDelta, lockedDelta, adjustmentDelta].every(isSafeInteger)
+    ![
+      pendingDelta,
+      earningsDelta,
+      lockedDelta,
+      refundHoldDelta,
+      adjustmentDelta
+    ].every(isSafeInteger)
   ) {
     throw new Error('All creator balance deltas must be safe integers.');
   }
@@ -1197,6 +2548,12 @@ async function syncCreatorBalancesWithLedger({
       filter.payoutLockedBalance = { $gte: Math.abs(lockedDelta) };
     }
   }
+  if (refundHoldDelta !== 0) {
+    incFields.refundHoldBalance = refundHoldDelta;
+    if (refundHoldDelta < 0) {
+      filter.refundHoldBalance = { $gte: Math.abs(refundHoldDelta) };
+    }
+  }
   if (adjustmentDelta !== 0) {
     incFields.platformAdjustmentBalance = adjustmentDelta;
   }
@@ -1227,7 +2584,7 @@ async function syncCreatorBalancesWithLedger({
 }
 
 // --------------------------------------------------
-// 6. Safe JSON Output & Indexes
+// 7. Safe JSON Output & Indexes
 // --------------------------------------------------
 
 function removeSensitiveUserFields(document, result) {
@@ -1253,9 +2610,13 @@ creatorSchema.index({ role: 1 });
 customerSchema.index({ tenantId: 1, email: 1 }, { unique: true });
 customerSchema.index({ tenantId: 1, accountStatus: 1, isDeleted: 1 });
 
-function issueSessionJti() {
-  return crypto.randomBytes(24).toString('hex');
-}
+notificationSchema.index({
+  tenantId: 1,
+  recipientId: 1,
+  recipientRole: 1,
+  isRead: 1,
+  createdAt: -1
+});
 
 const Creator =
   mongoose.models.Creator || mongoose.model('Creator', creatorSchema);
@@ -1263,16 +2624,26 @@ const Creator =
 const Customer =
   mongoose.models.Customer || mongoose.model('Customer', customerSchema);
 
+const Notification =
+  mongoose.models.Notification || mongoose.model('Notification', notificationSchema);
+
 module.exports = {
   Creator,
   Customer,
+  Notification,
   customerAddressSchema,
   creatorSubscriptionSchema,
   creatorPayoutMethodSchema,
+  payoutMethodAuditSchema,
+  notificationSchema,
+  SUBSCRIPTION_PLANS,
+  NOTIFICATION_TYPES,
+  RECIPIENT_ROLES,
   pkMobilePattern,
   internationalPhonePattern,
   emailPattern,
   bcryptHashPattern,
+  ibanPattern,
   MAX_ADDRESSES_PER_CUSTOMER,
   validUrl,
   isSafeInteger,
@@ -1282,9 +2653,36 @@ module.exports = {
   normalizeDefaultAddresses,
   normalizeIsoCountryCode,
   mapCustomerAddressToOrderShipping,
+  assertValidCredentialsInput,
+  validateCreatorSignupPayload,
+  validateCustomerSignupPayload,
+  issueSessionJti,
+  getPlanConfig,
   normalizeCreatorSubscription,
+  validateSubscriptionStrict,
+  isSubscriptionActive,
+  assertCreatorCanCreateProduct,
   normalizeCreatorPayoutMethod,
+  validatePayoutMethodStrict,
+  assertFinancialBalanceIntegrity,
+  buildPayoutAuditEntry,
+  createNotification,
+  notifyAdminsAndSuperAdmins,
+  markNotificationAsRead,
+  getUnreadNotificationsCount,
+  registerCreator,
+  registerCustomer,
+  authenticateCreator,
+  authenticateCustomer,
+  resetAccountPassword,
+  updateSafeProfile,
+  softDeleteCustomerAccount,
+  revokeUserSession,
+  setCreatorAccountStatus,
+  verifyCreatorAccount,
+  activateOrRenewCreatorSubscription,
+  checkAndNotifySubscriptionLifecycle,
+  updateCreatorPayoutMethodWithAudit,
   assertActiveCustomerAndCreator,
-  syncCreatorBalancesWithLedger,
-  issueSessionJti
+  syncCreatorBalancesWithLedger
 };
