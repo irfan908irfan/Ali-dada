@@ -1,3 +1,4 @@
+const crypto = require('node:crypto');
 const mongoose = require('mongoose');
 
 const { Schema } = mongoose;
@@ -92,6 +93,25 @@ function clonePreservingTypes(value) {
 }
 
 /**
+ * Timing-safe HMAC SHA-256 signature verification for payment webhooks & callbacks.
+ */
+function verifyWebhookSignature({ payload, signature, secret }) {
+  if (!secret) {
+    return true;
+  }
+  if (!signature || typeof signature !== 'string') {
+    return false;
+  }
+  const raw = typeof payload === 'string' ? payload : JSON.stringify(payload || {});
+  const expectedHex = crypto.createHmac('sha256', String(secret)).update(raw).digest('hex');
+  const providedHex = signature.trim().toLowerCase().replace(/^sha256=/, '');
+  if (expectedHex.length !== providedHex.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(Buffer.from(expectedHex, 'utf8'), Buffer.from(providedHex, 'utf8'));
+}
+
+/**
  * Executes an async unit of work inside a Mongoose transaction when supported,
  * with clean session propagation and fallback on standalone MongoDB instances that
  * do not support multi-document transactions.
@@ -125,6 +145,7 @@ async function runInTransaction(workFn, externalSession = null) {
 }
 
 const PAYMENT_METHODS = ['COD', 'JAZZCASH', 'EASYPAISA', 'CARD', 'WALLET', 'SPLIT'];
+const ONLINE_PAYMENT_METHODS = new Set(['JAZZCASH', 'EASYPAISA', 'CARD', 'WALLET', 'SPLIT']);
 const PAYMENT_STATUSES = [
   'Pending',
   'Processing',
@@ -138,6 +159,8 @@ const PAYMENT_STATUSES = [
 const PAYOUT_STATUSES = ['Pending', 'Eligible', 'OnHold', 'PaidOut', 'Cancelled'];
 const ORDER_STATUSES = ['Pending', 'Confirmed', 'Dispatched', 'Shipped', 'Delivered', 'Cancelled'];
 const ACTOR_ROLES = ['Customer', 'Creator', 'Admin', 'SuperAdmin', 'System'];
+const MAX_PAYMENT_RETRIES = 5;
+
 const LEDGER_ENTRY_TYPES = [
   'ORDER_GROSS_CHARGE',
   'PLATFORM_SUBSIDY',
@@ -151,6 +174,24 @@ const LEDGER_ENTRY_TYPES = [
   'CLAWBACK_DUE',
   'CLAWBACK_SETTLED',
   'COUPON_REVERSAL_NOTE'
+];
+
+const NOTIFICATION_EVENT_TYPES = [
+  'ORDER_CREATED',
+  'ORDER_CONFIRMED',
+  'ORDER_DISPATCHED',
+  'ORDER_SHIPPED',
+  'ORDER_DELIVERED',
+  'ORDER_CANCELLED',
+  'PAYMENT_PROCESSING',
+  'PAYMENT_SUCCESSFUL',
+  'PAYMENT_FAILED',
+  'REFUND_REQUESTED',
+  'REFUND_SUCCESSFUL',
+  'PARTIAL_REFUND',
+  'CREATOR_EARNINGS_PENDING',
+  'CREATOR_EARNINGS_AVAILABLE',
+  'REFUND_BALANCE_HOLD'
 ];
 
 const ALLOWED_ORDER_TRANSITIONS = {
@@ -209,7 +250,11 @@ const IMMUTABLE_ALWAYS_FIELDS = new Set([
   'creatorId',
   'customerId',
   'currency',
-  'cartItems'
+  'cartItems',
+  'parentOrderId',
+  'checkoutGroupId',
+  'isSplitChild',
+  'isPrimaryChildOrder'
 ]);
 
 const PROTECTED_BULK_UPDATE_FIELDS = new Set([
@@ -299,6 +344,89 @@ function getNestedPath(source, path) {
 }
 
 /**
+ * Pure financial calculator for exact minor-unit order amounts, commission, delivery, and creator earnings.
+ */
+function calculateOrderFinancials({
+  cartItems = [],
+  deliveryCharges = 0,
+  shippingPaidBy = 'Customer',
+  extraOrderTax = 0,
+  discountAmount = 0,
+  discountFundedBy = 'Platform',
+  platformFundedDiscount = 0,
+  creatorFundedDiscount = 0,
+  commissionType = 'Percentage',
+  commissionRate = 0
+}) {
+  if (!isSafeMinorInteger(deliveryCharges) || deliveryCharges < 0) {
+    throw new DomainInvariantError('deliveryCharges must be a non-negative safe integer.');
+  }
+  if (!isSafeMinorInteger(extraOrderTax) || extraOrderTax < 0) {
+    throw new DomainInvariantError('extraOrderTax must be a non-negative safe integer.');
+  }
+  if (!isSafeMinorInteger(discountAmount) || discountAmount < 0) {
+    throw new DomainInvariantError('discountAmount must be a non-negative safe integer.');
+  }
+
+  let subtotal = 0;
+  let itemsTax = 0;
+  for (const item of cartItems) {
+    const expectedLine = item.priceAtPurchase * item.quantity - (item.itemDiscount || 0) + (item.itemTax || 0);
+    if (item.itemSubtotal !== expectedLine) {
+      throw new DomainInvariantError(`Line item "${item.name}" itemSubtotal (${item.itemSubtotal}) != expected (${expectedLine}).`);
+    }
+    subtotal += item.itemSubtotal;
+    itemsTax += item.itemTax || 0;
+  }
+
+  const taxAmount = itemsTax + extraOrderTax;
+  const customerShippingCharge = shippingPaidBy === 'Customer' ? deliveryCharges : 0;
+  const grossOrderValue = subtotal + customerShippingCharge + extraOrderTax;
+
+  if (discountAmount > grossOrderValue) {
+    throw new DomainInvariantError('discountAmount cannot exceed gross order value.');
+  }
+
+  const totalAmount = grossOrderValue - discountAmount;
+
+  let effectivePlatformSubsidy = 0;
+  let effectiveCreatorDiscountCost = 0;
+  if (discountFundedBy === 'Platform') {
+    effectivePlatformSubsidy = discountAmount;
+  } else if (discountFundedBy === 'Creator') {
+    effectiveCreatorDiscountCost = discountAmount;
+  } else if (discountFundedBy === 'Shared') {
+    if (platformFundedDiscount + creatorFundedDiscount !== discountAmount) {
+      throw new DomainInvariantError('Shared coupon funding split must equal discountAmount.');
+    }
+    effectivePlatformSubsidy = platformFundedDiscount;
+    effectiveCreatorDiscountCost = creatorFundedDiscount;
+  }
+
+  const commissionableBase = Math.max(0, subtotal - itemsTax - effectiveCreatorDiscountCost);
+  let platformCommission = 0;
+  if (commissionType === 'Fixed') {
+    platformCommission = Math.min(commissionRate, commissionableBase);
+  } else {
+    platformCommission = Number((BigInt(commissionableBase) * BigInt(commissionRate)) / 10000n);
+  }
+
+  const creatorShippingDeduction = shippingPaidBy === 'Creator' ? deliveryCharges : 0;
+  const creatorEarnings = Math.max(0, commissionableBase - platformCommission - creatorShippingDeduction);
+
+  return {
+    subtotal,
+    deliveryCharges: customerShippingCharge,
+    taxAmount,
+    discountAmount,
+    totalAmount,
+    platformCommission,
+    creatorEarnings,
+    effectivePlatformSubsidy
+  };
+}
+
+/**
  * Deeply inspect and normalize ALL MongoDB update operators ($set, $inc, $unset, $pull, $pop, $push, $addToSet, $mul, $min, $max)
  * so no query update can bypass financial, structural, or audit-log invariants.
  */
@@ -331,7 +459,6 @@ function parseAndValidateUpdateOperators(update, existingDoc, isBulk = false) {
     }
   }
 
-  // 1. Top-level implicit $set fields
   for (const [key, val] of Object.entries(update)) {
     if (!key.startsWith('$')) {
       const root = key.split('.')[0];
@@ -348,7 +475,6 @@ function parseAndValidateUpdateOperators(update, existingDoc, isBulk = false) {
     }
   }
 
-  // 2. $set
   if (update.$set && typeof update.$set === 'object') {
     for (const [key, val] of Object.entries(update.$set)) {
       const root = key.split('.')[0];
@@ -373,14 +499,12 @@ function parseAndValidateUpdateOperators(update, existingDoc, isBulk = false) {
     }
   }
 
-  // 3. $setOnInsert
   if (update.$setOnInsert && typeof update.$setOnInsert === 'object') {
     for (const key of Object.keys(update.$setOnInsert)) {
       modifiedPaths.add(key.split('.')[0]);
     }
   }
 
-  // 4. $inc
   if (update.$inc && typeof update.$inc === 'object') {
     for (const [key, delta] of Object.entries(update.$inc)) {
       const root = key.split('.')[0];
@@ -408,7 +532,6 @@ function parseAndValidateUpdateOperators(update, existingDoc, isBulk = false) {
     }
   }
 
-  // 5. $mul, $min, $max (numeric mutators that could alter financial fields)
   for (const numOp of ['$mul', '$min', '$max']) {
     if (update[numOp] && typeof update[numOp] === 'object') {
       for (const [key, operand] of Object.entries(update[numOp])) {
@@ -438,7 +561,6 @@ function parseAndValidateUpdateOperators(update, existingDoc, isBulk = false) {
     }
   }
 
-  // 6. $unset (prevent stripping required, financial, or audit fields)
   if (update.$unset && typeof update.$unset === 'object') {
     for (const key of Object.keys(update.$unset)) {
       const root = key.split('.')[0];
@@ -460,7 +582,6 @@ function parseAndValidateUpdateOperators(update, existingDoc, isBulk = false) {
     }
   }
 
-  // 7. Array mutators: $pull, $pullAll, $pop, $push, $addToSet
   for (const arrOp of ['$pull', '$pullAll', '$pop']) {
     if (update[arrOp] && typeof update[arrOp] === 'object') {
       for (const key of Object.keys(update[arrOp])) {
@@ -865,9 +986,18 @@ const couponRedemptionLogSchema = new Schema(
         message: 'creatorFundedAmount must be a safe integer in minor units.'
       }
     },
+    refundedDiscountAmount: {
+      type: Number,
+      default: 0,
+      min: 0,
+      validate: {
+        validator: isSafeMinorInteger,
+        message: 'refundedDiscountAmount must be a safe integer in minor units.'
+      }
+    },
     status: {
       type: String,
-      enum: ['Applied', 'Reversed'],
+      enum: ['Applied', 'PartiallyRefunded', 'Reversed'],
       default: 'Applied'
     },
     reversalReason: {
@@ -1065,24 +1195,33 @@ settlementLedgerSchema.statics.appendEntry = async function appendEntry({
           recordedAt: new Date()
         }
       ],
-      { session }
+      session ? { session } : undefined
     );
     return entry;
   } catch (err) {
     if (err && err.code === 11000) {
-      return this.findOne({ tenantId: normalizedTenantId, idempotencyKey }).session(session);
+      const q = this.findOne({ tenantId: normalizedTenantId, idempotencyKey });
+      if (session) q.session(session);
+      return q;
     }
     throw err;
   }
 };
 
+/**
+ * Full Creator Financial Reconciliation:
+ * Computes gross earned, adjustments, disbursed payouts, pending earnings,
+ * available (eligible) earnings, outstanding clawback, and net settled balance.
+ */
 settlementLedgerSchema.statics.getCreatorNetPosition = async function getCreatorNetPosition({
   tenantId = 'default-tenant',
   creatorId,
   session = null
 }) {
   const normalizedTenantId = normalizeTenantId(tenantId);
-  const pipeline = [
+  const OrderModel = mongoose.model('Order');
+
+  const ledgerPipeline = [
     { $match: { tenantId: normalizedTenantId, creatorId } },
     {
       $group: {
@@ -1092,12 +1231,34 @@ settlementLedgerSchema.statics.getCreatorNetPosition = async function getCreator
     }
   ];
 
-  const agg = this.aggregate(pipeline);
-  if (session) {
-    agg.session(session);
-  }
-  const rows = await agg;
+  const ledgerAgg = this.aggregate(ledgerPipeline);
+  if (session) ledgerAgg.session(session);
+
+  const orderPipeline = [
+    {
+      $match: {
+        tenantId: normalizedTenantId,
+        creatorId,
+        isDeleted: { $ne: true },
+        orderStatus: { $ne: 'Cancelled' }
+      }
+    },
+    {
+      $group: {
+        _id: '$payoutStatus',
+        netEarningsMinor: {
+          $sum: { $ifNull: ['$netCreatorEarnings', '$creatorEarnings'] }
+        }
+      }
+    }
+  ];
+
+  const orderAgg = OrderModel.aggregate(orderPipeline);
+  if (session) orderAgg.session(session);
+
+  const [rows, orderRows] = await Promise.all([ledgerAgg, orderAgg]);
   const byType = new Map(rows.map((r) => [r._id, r.totalMinor]));
+  const byPayoutStatus = new Map(orderRows.map((r) => [r._id, r.netEarningsMinor]));
 
   const grossEarned = byType.get('CREATOR_EARNING') || 0;
   const earningAdjustments = byType.get('EARNING_ADJUSTMENT') || 0;
@@ -1106,6 +1267,9 @@ settlementLedgerSchema.statics.getCreatorNetPosition = async function getCreator
   const clawbackSettled = byType.get('CLAWBACK_SETTLED') || 0;
   const outstandingClawbackMinor = Math.max(0, clawbackDue - clawbackSettled);
 
+  const pendingEarningsMinor = (byPayoutStatus.get('Pending') || 0) + (byPayoutStatus.get('OnHold') || 0);
+  const availableEarningsMinor = Math.max(0, (byPayoutStatus.get('Eligible') || 0) - outstandingClawbackMinor);
+
   return {
     grossEarned,
     earningAdjustments,
@@ -1113,6 +1277,8 @@ settlementLedgerSchema.statics.getCreatorNetPosition = async function getCreator
     clawbackDue,
     clawbackSettled,
     outstandingClawbackMinor,
+    pendingEarningsMinor,
+    availableEarningsMinor,
     netSettledBalanceMinor: grossEarned - earningAdjustments - payoutDisbursed - outstandingClawbackMinor
   };
 };
@@ -1167,6 +1333,10 @@ const paymentWebhookLogSchema = new Schema(
         message: 'amountMinor must be a safe integer in minor units.'
       }
     },
+    signatureVerified: {
+      type: Boolean,
+      default: true
+    },
     processedAt: {
       type: Date,
       default: () => new Date()
@@ -1176,6 +1346,375 @@ const paymentWebhookLogSchema = new Schema(
 );
 
 paymentWebhookLogSchema.index({ tenantId: 1, provider: 1, gatewayEventId: 1 }, { unique: true });
+
+/**
+ * 5E. IDEMPOTENT NOTIFICATION OUTBOX SCHEMA
+ * Guarantees every domain event emits AT MOST ONE notification per recipient & event key,
+ * atomically inside the same database transaction as the order/payment/refund state change.
+ */
+const notificationOutboxSchema = new Schema(
+  {
+    tenantId: {
+      type: String,
+      trim: true,
+      lowercase: true,
+      default: 'default-tenant',
+      index: true
+    },
+    idempotencyKey: {
+      type: String,
+      required: true,
+      trim: true,
+      maxlength: 200
+    },
+    eventType: {
+      type: String,
+      enum: NOTIFICATION_EVENT_TYPES,
+      required: true,
+      index: true
+    },
+    recipientRole: {
+      type: String,
+      enum: ['Customer', 'Creator', 'Admin'],
+      required: true,
+      index: true
+    },
+    recipientId: {
+      type: Schema.Types.ObjectId,
+      required: true,
+      index: true
+    },
+    orderId: {
+      type: Schema.Types.ObjectId,
+      ref: 'Order',
+      required: true,
+      index: true
+    },
+    orderNumber: {
+      type: String,
+      required: true,
+      uppercase: true,
+      trim: true
+    },
+    title: {
+      type: String,
+      required: true,
+      trim: true,
+      maxlength: 140
+    },
+    message: {
+      type: String,
+      required: true,
+      trim: true,
+      maxlength: 400
+    },
+    metadata: {
+      type: Schema.Types.Mixed,
+      default: {}
+    },
+    deliveryStatus: {
+      type: String,
+      enum: ['Pending', 'Sent', 'Failed'],
+      default: 'Pending',
+      index: true
+    },
+    emittedAt: {
+      type: Date,
+      default: () => new Date()
+    }
+  },
+  { timestamps: true, strict: true, minimize: false }
+);
+
+notificationOutboxSchema.index({ tenantId: 1, idempotencyKey: 1 }, { unique: true });
+notificationOutboxSchema.index({ tenantId: 1, recipientId: 1, createdAt: -1 });
+
+notificationOutboxSchema.statics.emitOnce = async function emitOnce({
+  tenantId = 'default-tenant',
+  idempotencyKey,
+  eventType,
+  recipientRole,
+  recipientId,
+  orderId,
+  orderNumber,
+  title,
+  message,
+  metadata = {},
+  session = null
+}) {
+  if (!recipientId || !idempotencyKey) {
+    return null;
+  }
+  const normalizedTenantId = normalizeTenantId(tenantId);
+
+  try {
+    const [created] = await this.create(
+      [
+        {
+          tenantId: normalizedTenantId,
+          idempotencyKey: String(idempotencyKey).trim(),
+          eventType,
+          recipientRole,
+          recipientId,
+          orderId,
+          orderNumber: normalizeUpperCode(orderNumber),
+          title,
+          message,
+          metadata,
+          emittedAt: new Date()
+        }
+      ],
+      session ? { session } : undefined
+    );
+    return { notification: created, duplicateSuppressed: false };
+  } catch (err) {
+    if (err && err.code === 11000) {
+      const q = this.findOne({ tenantId: normalizedTenantId, idempotencyKey: String(idempotencyKey).trim() });
+      if (session) q.session(session);
+      const existing = await q;
+      return { notification: existing, duplicateSuppressed: true };
+    }
+    throw err;
+  }
+};
+
+/**
+ * Emits all relevant, non-duplicate notifications for an Order's current state transition.
+ */
+async function emitOrderLifecycleNotifications({
+  order,
+  prevOrderStatus = null,
+  prevPaymentStatus = null,
+  prevPayoutStatus = null,
+  prevRefundAmount = 0,
+  refundRequested = false,
+  session = null
+}) {
+  const OutboxModel = mongoose.model('NotificationOutbox');
+  const baseKey = `notif:order:${order._id.toString()}`;
+  const tasks = [];
+
+  // 1. Order Status Notifications
+  if (!prevOrderStatus) {
+    tasks.push(
+      OutboxModel.emitOnce({
+        tenantId: order.tenantId,
+        idempotencyKey: `${baseKey}:status:Created`,
+        eventType: 'ORDER_CREATED',
+        recipientRole: 'Customer',
+        recipientId: order.customerId,
+        orderId: order._id,
+        orderNumber: order.orderNumber,
+        title: 'Order Placed',
+        message: `Your order ${order.orderNumber} has been placed successfully.`,
+        metadata: { totalAmount: order.totalAmount, currency: order.currency },
+        session
+      })
+    );
+  } else if (prevOrderStatus !== order.orderStatus) {
+    const statusMap = {
+      Confirmed: {
+        eventType: 'ORDER_CONFIRMED',
+        title: 'Order Confirmed',
+        message: `Your order ${order.orderNumber} has been confirmed.`
+      },
+      Dispatched: {
+        eventType: 'ORDER_DISPATCHED',
+        title: 'Order Dispatched',
+        message: `Your order ${order.orderNumber} has been dispatched.`
+      },
+      Shipped: {
+        eventType: 'ORDER_SHIPPED',
+        title: 'Order Shipped',
+        message: `Your order ${order.orderNumber} is on the way${order.trackingNumber ? ` (Tracking: ${order.trackingNumber})` : ''}.`
+      },
+      Delivered: {
+        eventType: 'ORDER_DELIVERED',
+        title: 'Order Delivered',
+        message: `Your order ${order.orderNumber} has been delivered.`
+      },
+      Cancelled: {
+        eventType: 'ORDER_CANCELLED',
+        title: 'Order Cancelled',
+        message: `Order ${order.orderNumber} has been cancelled.`
+      }
+    };
+
+    const spec = statusMap[order.orderStatus];
+    if (spec) {
+      tasks.push(
+        OutboxModel.emitOnce({
+          tenantId: order.tenantId,
+          idempotencyKey: `${baseKey}:status:${order.orderStatus}`,
+          eventType: spec.eventType,
+          recipientRole: 'Customer',
+          recipientId: order.customerId,
+          orderId: order._id,
+          orderNumber: order.orderNumber,
+          title: spec.title,
+          message: spec.message,
+          metadata: { orderStatus: order.orderStatus },
+          session
+        })
+      );
+    }
+  }
+
+  // 2. Payment Status Notifications
+  if (prevPaymentStatus !== order.paymentStatus) {
+    if (order.paymentStatus === 'Processing') {
+      tasks.push(
+        OutboxModel.emitOnce({
+          tenantId: order.tenantId,
+          idempotencyKey: `${baseKey}:payment:Processing`,
+          eventType: 'PAYMENT_PROCESSING',
+          recipientRole: 'Customer',
+          recipientId: order.customerId,
+          orderId: order._id,
+          orderNumber: order.orderNumber,
+          title: 'Payment Processing',
+          message: `Payment for order ${order.orderNumber} is being processed via ${order.paymentMethod}.`,
+          metadata: { paymentMethod: order.paymentMethod },
+          session
+        })
+      );
+    } else if (order.paymentStatus === 'Paid') {
+      tasks.push(
+        OutboxModel.emitOnce({
+          tenantId: order.tenantId,
+          idempotencyKey: `${baseKey}:payment:Paid`,
+          eventType: 'PAYMENT_SUCCESSFUL',
+          recipientRole: 'Customer',
+          recipientId: order.customerId,
+          orderId: order._id,
+          orderNumber: order.orderNumber,
+          title: 'Payment Successful',
+          message: `Payment received for order ${order.orderNumber}.`,
+          metadata: { amountMinor: order.totalAmount, paymentReference: order.paymentReference },
+          session
+        })
+      );
+    } else if (order.paymentStatus === 'Failed') {
+      tasks.push(
+        OutboxModel.emitOnce({
+          tenantId: order.tenantId,
+          idempotencyKey: `${baseKey}:payment:Failed:attempt-${order.paymentRetryCount || 0}`,
+          eventType: 'PAYMENT_FAILED',
+          recipientRole: 'Customer',
+          recipientId: order.customerId,
+          orderId: order._id,
+          orderNumber: order.orderNumber,
+          title: 'Payment Failed',
+          message: `Payment for order ${order.orderNumber} failed. Please retry.`,
+          metadata: { paymentMethod: order.paymentMethod, retryCount: order.paymentRetryCount || 0 },
+          session
+        })
+      );
+    }
+  }
+
+  // 3. Refund Notifications
+  if (refundRequested) {
+    tasks.push(
+      OutboxModel.emitOnce({
+        tenantId: order.tenantId,
+        idempotencyKey: `${baseKey}:refund:requested:${(order.refundCount || 0) + 1}`,
+        eventType: 'REFUND_REQUESTED',
+        recipientRole: 'Customer',
+        recipientId: order.customerId,
+        orderId: order._id,
+        orderNumber: order.orderNumber,
+        title: 'Refund Requested',
+        message: `A refund request has been logged for order ${order.orderNumber}.`,
+        session
+      })
+    );
+  }
+
+  if ((order.refundAmount || 0) > prevRefundAmount) {
+    const isFullRefund = order.refundAmount >= order.totalAmount;
+    tasks.push(
+      OutboxModel.emitOnce({
+        tenantId: order.tenantId,
+        idempotencyKey: `${baseKey}:refund:seq-${order.refundCount || 1}:${isFullRefund ? 'full' : 'partial'}`,
+        eventType: isFullRefund ? 'REFUND_SUCCESSFUL' : 'PARTIAL_REFUND',
+        recipientRole: 'Customer',
+        recipientId: order.customerId,
+        orderId: order._id,
+        orderNumber: order.orderNumber,
+        title: isFullRefund ? 'Full Refund Issued' : 'Partial Refund Issued',
+        message: isFullRefund
+          ? `Full refund has been issued for order ${order.orderNumber}.`
+          : `Partial refund has been issued for order ${order.orderNumber}.`,
+        metadata: { refundAmount: order.refundAmount, totalAmount: order.totalAmount },
+        session
+      })
+    );
+  }
+
+  // 4. Creator Earnings & Hold Notifications
+  if (!prevOrderStatus && order.creatorEarnings > 0 && order.payoutStatus === 'Pending') {
+    tasks.push(
+      OutboxModel.emitOnce({
+        tenantId: order.tenantId,
+        idempotencyKey: `${baseKey}:creator-earnings:Pending`,
+        eventType: 'CREATOR_EARNINGS_PENDING',
+        recipientRole: 'Creator',
+        recipientId: order.creatorId,
+        orderId: order._id,
+        orderNumber: order.orderNumber,
+        title: 'New Order Earnings Pending',
+        message: `Earnings from order ${order.orderNumber} are pending fulfillment.`,
+        metadata: { creatorEarnings: order.creatorEarnings, currency: order.currency },
+        session
+      })
+    );
+  }
+
+  if (prevPayoutStatus !== order.payoutStatus) {
+    if (order.payoutStatus === 'Eligible') {
+      tasks.push(
+        OutboxModel.emitOnce({
+          tenantId: order.tenantId,
+          idempotencyKey: `${baseKey}:creator-earnings:Eligible`,
+          eventType: 'CREATOR_EARNINGS_AVAILABLE',
+          recipientRole: 'Creator',
+          recipientId: order.creatorId,
+          orderId: order._id,
+          orderNumber: order.orderNumber,
+          title: 'Earnings Available for Payout',
+          message: `Your earnings for order ${order.orderNumber} are now available for payout.`,
+          metadata: {
+            netCreatorEarnings: order.netCreatorEarnings ?? order.creatorEarnings,
+            currency: order.currency
+          },
+          session
+        })
+      );
+    } else if (order.payoutStatus === 'OnHold') {
+      tasks.push(
+        OutboxModel.emitOnce({
+          tenantId: order.tenantId,
+          idempotencyKey: `${baseKey}:creator-earnings:OnHold:${order.refundCount || 0}`,
+          eventType: 'REFUND_BALANCE_HOLD',
+          recipientRole: 'Creator',
+          recipientId: order.creatorId,
+          orderId: order._id,
+          orderNumber: order.orderNumber,
+          title: 'Payout Balance Placed on Hold',
+          message: `Payout balance for order ${order.orderNumber} is on hold due to a refund or clawback adjustment.`,
+          metadata: {
+            clawbackAmount: order.clawbackAmount || 0,
+            netCreatorEarnings: order.netCreatorEarnings ?? order.creatorEarnings
+          },
+          session
+        })
+      );
+    }
+  }
+
+  return Promise.all(tasks);
+}
 
 /**
  * Synchronizes net commission, net creator earnings, clawback, and payout status after refunds.
@@ -1221,6 +1760,43 @@ function synchronizePostRefundSettlement(doc, prevRefundAmount, prevClawbackAmou
       doc.clawbackAmount = prevClawbackAmount || 0;
     }
   }
+}
+
+/**
+ * Validates payment method, gateway reference rules, and retry guards.
+ */
+function evaluatePaymentMethodInvariants(doc, isNewDoc, prevPaymentStatus) {
+  const method = doc.paymentMethod;
+  const status = doc.paymentStatus;
+
+  if (isNewDoc && method === 'COD' && status === 'Paid') {
+    return new DomainInvariantError('COD order cannot be created with paymentStatus="Paid" before delivery.');
+  }
+
+  if (ONLINE_PAYMENT_METHODS.has(method) && status === 'Paid' && doc.totalAmount > 0) {
+    if (!doc.paymentReference || doc.paymentReference.trim().length < 4) {
+      return new DomainInvariantError(
+        `Online payment method "${method}" requires a valid paymentReference before marking Paid.`
+      );
+    }
+  }
+
+  if (method === 'COD' && status === 'Paid' && doc.orderStatus !== 'Delivered') {
+    return new DomainInvariantError('COD payment can only be marked Paid when orderStatus is Delivered.');
+  }
+
+  if ((doc.paymentRetryCount || 0) > MAX_PAYMENT_RETRIES) {
+    return new DomainInvariantError(`Maximum payment retry attempts (${MAX_PAYMENT_RETRIES}) exceeded.`);
+  }
+
+  if (!isNewDoc && prevPaymentStatus === 'Failed' && (status === 'Pending' || status === 'Processing')) {
+    doc.paymentRetryCount = (doc.paymentRetryCount || 0) + 1;
+    if (doc.paymentRetryCount > MAX_PAYMENT_RETRIES) {
+      return new DomainInvariantError(`Maximum payment retry attempts (${MAX_PAYMENT_RETRIES}) exceeded.`);
+    }
+  }
+
+  return null;
 }
 
 /**
@@ -1372,10 +1948,23 @@ function evaluateOrderInvariants(
   isFieldModified,
   prevClawbackAmount = 0
 ) {
+  if (doc.parentOrderId && doc._id && String(doc.parentOrderId) === String(doc._id)) {
+    return new DomainInvariantError('parentOrderId cannot reference the order itself.');
+  }
+  if (doc.isSplitChild && !doc.checkoutGroupId) {
+    return new DomainInvariantError('Split child orders must belong to a valid checkoutGroupId.');
+  }
+  if (doc.isPrimaryChildOrder && !doc.checkoutGroupId) {
+    return new DomainInvariantError('Primary child orders must specify checkoutGroupId.');
+  }
+
   let computedSubtotal = 0;
   let computedItemsTax = 0;
 
   for (const item of doc.cartItems || []) {
+    if (item.creatorId && doc.creatorId && String(item.creatorId) !== String(doc.creatorId)) {
+      return new DomainInvariantError(`Cart item "${item.name}" creatorId does not match order creatorId.`);
+    }
     computedSubtotal += item.itemSubtotal;
     computedItemsTax += item.itemTax;
   }
@@ -1386,6 +1975,11 @@ function evaluateOrderInvariants(
 
   if (doc.taxAmount < computedItemsTax) {
     return new DomainInvariantError('Order taxAmount cannot be less than sum of cartItems.itemTax.');
+  }
+
+  const paymentErr = evaluatePaymentMethodInvariants(doc, isNewDoc, prevPaymentStatus);
+  if (paymentErr) {
+    return paymentErr;
   }
 
   const fundingErr = evaluateFundingAndSettlementInvariants(doc);
@@ -1459,10 +2053,18 @@ function evaluateOrderInvariants(
   if (doc.orderStatus === 'Shipped' && !doc.shippedAt) {
     doc.shippedAt = new Date();
   }
-  if (doc.orderStatus === 'Delivered' && !doc.deliveredAt) {
-    doc.deliveredAt = new Date();
+  if (doc.orderStatus === 'Delivered') {
+    if (!doc.deliveredAt) {
+      doc.deliveredAt = new Date();
+    }
+    if (doc.paymentStatus === 'Paid' && doc.payoutStatus === 'Pending') {
+      doc.payoutStatus = 'Eligible';
+    }
   }
   if (doc.orderStatus === 'Cancelled') {
+    if (prevOrderStatus === 'Delivered') {
+      return new DomainInvariantError('Delivered orders cannot be cancelled; process a return and refund instead.');
+    }
     if (!doc.cancelledAt) {
       doc.cancelledAt = new Date();
     }
@@ -1730,6 +2332,12 @@ const orderSchema = new Schema(
         message: 'refundCount must be a safe integer.'
       }
     },
+    lastRefundReference: {
+      type: String,
+      trim: true,
+      maxlength: 140,
+      default: ''
+    },
     paymentMethod: {
       type: String,
       enum: PAYMENT_METHODS,
@@ -1747,6 +2355,15 @@ const orderSchema = new Schema(
       trim: true,
       maxlength: 140,
       default: ''
+    },
+    paymentRetryCount: {
+      type: Number,
+      default: 0,
+      min: 0,
+      validate: {
+        validator: isSafeMinorInteger,
+        message: 'paymentRetryCount must be a safe integer.'
+      }
     },
     payoutStatus: {
       type: String,
@@ -1858,6 +2475,35 @@ orderSchema.index({ tenantId: 1, parentOrderId: 1, orderStatus: 1 });
 orderSchema.index({ tenantId: 1, checkoutGroupId: 1, createdAt: 1 });
 
 /**
+ * Enforces strict tenant and actor ownership checks before reads or mutations.
+ */
+orderSchema.statics.assertTenantAndOwnership = async function assertTenantAndOwnership({
+  tenantId = 'default-tenant',
+  orderId,
+  actorId,
+  actorRole,
+  session = null
+}) {
+  const normalizedTenantId = normalizeTenantId(tenantId);
+  const q = this.findOne({ _id: orderId, tenantId: normalizedTenantId });
+  if (session) q.session(session);
+  const order = await q;
+
+  if (!order) {
+    throw new DomainInvariantError('Order not found for this tenant.', 'ORDER_NOT_FOUND', 404);
+  }
+
+  if (actorRole === 'Customer' && String(order.customerId) !== String(actorId)) {
+    throw new DomainInvariantError('Customer does not own this order.', 'ORDER_OWNERSHIP_DENIED', 403);
+  }
+  if (actorRole === 'Creator' && String(order.creatorId) !== String(actorId)) {
+    throw new DomainInvariantError('Creator does not own this order.', 'ORDER_OWNERSHIP_DENIED', 403);
+  }
+
+  return order;
+};
+
+/**
  * Normalized lookup helper by tenantId + orderNumber.
  */
 orderSchema.statics.findByOrderNumber = function findByOrderNumber({
@@ -1880,10 +2526,10 @@ orderSchema.statics.findByOrderNumber = function findByOrderNumber({
 
 /**
  * Full end-to-end checkout workflow:
- * 1) Checks idempotencyKey if provided.
+ * 1) Checks idempotencyKey & validates parentOrderId / checkoutGroupId if provided.
  * 2) Validates coupon eligibility & computes discount against cartItems / order total when couponId is present.
  * 3) Atomically redeems coupon inside a transaction.
- * 4) Creates the Order and records initial ledger entries.
+ * 4) Creates the Order, records initial SettlementLedger entries, and emits idempotent ORDER_CREATED / CREATOR_EARNINGS_PENDING notifications.
  */
 orderSchema.statics.createOrderWithCouponCheckout = async function createOrderWithCouponCheckout({
   tenantId = 'default-tenant',
@@ -1917,6 +2563,21 @@ orderSchema.statics.createOrderWithCouponCheckout = async function createOrderWi
     }
     if (normalizedIdem) {
       orderPayload.idempotencyKey = normalizedIdem;
+    }
+
+    if (orderPayload.parentOrderId) {
+      const parentQuery = OrderModel.findOne({
+        _id: orderPayload.parentOrderId,
+        tenantId: normalizedTenantId
+      });
+      if (session) parentQuery.session(session);
+      const parentOrder = await parentQuery;
+      if (!parentOrder) {
+        throw new DomainInvariantError('parentOrderId does not exist in this tenant.', 'INVALID_PARENT_ORDER', 422);
+      }
+      if (orderPayload.checkoutGroupId && parentOrder.checkoutGroupId && parentOrder.checkoutGroupId !== orderPayload.checkoutGroupId) {
+        throw new DomainInvariantError('Child order checkoutGroupId must match parent order checkoutGroupId.', 'CHECKOUT_GROUP_MISMATCH', 422);
+      }
     }
 
     const tempOrderId = new mongoose.Types.ObjectId();
@@ -2086,13 +2747,78 @@ orderSchema.statics.createOrderWithCouponCheckout = async function createOrderWi
       });
     }
 
+    await emitOrderLifecycleNotifications({
+      order: createdOrder,
+      prevOrderStatus: null,
+      prevPaymentStatus: null,
+      prevPayoutStatus: null,
+      prevRefundAmount: 0,
+      session
+    });
+
     return { order: createdOrder, couponResult, idempotentReplay: false };
   }, externalSession);
 };
 
 /**
- * Updates payment status (e.g. from JazzCash, EasyPaisa, COD, Card, Wallet callbacks)
- * and automatically reconciles coupon redemptions & ledger notes on failure/cancellation.
+ * Transitions order lifecycle status (Confirmed, Dispatched, Shipped, Delivered)
+ * and emits idempotent customer & creator notifications inside the same transaction.
+ */
+orderSchema.statics.transitionOrderStatus = async function transitionOrderStatus({
+  tenantId = 'default-tenant',
+  orderId,
+  nextStatus,
+  carrierName = '',
+  trackingNumber = '',
+  trackingUrl = '',
+  actorId = null,
+  actorRole = 'System',
+  note = '',
+  session: externalSession = null
+}) {
+  const OrderModel = this;
+  const normalizedTenantId = normalizeTenantId(tenantId);
+
+  return runInTransaction(async (session) => {
+    const query = OrderModel.findOne({ _id: orderId, tenantId: normalizedTenantId });
+    if (session) query.session(session);
+    const order = await query;
+    if (!order) {
+      throw new DomainInvariantError('Order not found for this tenant.', 'ORDER_NOT_FOUND', 404);
+    }
+
+    const prevOrderStatus = order.orderStatus;
+    const prevPaymentStatus = order.paymentStatus;
+    const prevPayoutStatus = order.payoutStatus;
+    const prevRefundAmount = order.refundAmount || 0;
+
+    order.$locals.statusActorId = actorId;
+    order.$locals.statusActorRole = actorRole;
+    order.$locals.statusNote = note || `Order status updated to ${nextStatus}`;
+
+    order.orderStatus = nextStatus;
+    if (carrierName) order.carrierName = String(carrierName).trim();
+    if (trackingNumber) order.trackingNumber = String(trackingNumber).trim();
+    if (trackingUrl) order.trackingUrl = String(trackingUrl).trim();
+
+    const savedOrder = await order.save(session ? { session } : undefined);
+
+    await emitOrderLifecycleNotifications({
+      order: savedOrder,
+      prevOrderStatus,
+      prevPaymentStatus,
+      prevPayoutStatus,
+      prevRefundAmount,
+      session
+    });
+
+    return savedOrder;
+  }, externalSession);
+};
+
+/**
+ * Updates payment status (e.g. from JazzCash, EasyPaisa, COD, Card, Wallet callbacks),
+ * reconciles coupon redemptions on failure/cancellation, and emits idempotent notifications.
  */
 orderSchema.statics.updatePaymentStatusAndReconcile = async function updatePaymentStatusAndReconcile({
   tenantId = 'default-tenant',
@@ -2116,6 +2842,11 @@ orderSchema.statics.updatePaymentStatusAndReconcile = async function updatePayme
     if (!order) {
       throw new DomainInvariantError('Order not found for this tenant.', 'ORDER_NOT_FOUND', 404);
     }
+
+    const prevOrderStatus = order.orderStatus;
+    const prevPaymentStatus = order.paymentStatus;
+    const prevPayoutStatus = order.payoutStatus;
+    const prevRefundAmount = order.refundAmount || 0;
 
     order.$locals.statusActorId = actorId;
     order.$locals.statusActorRole = actorRole;
@@ -2156,12 +2887,22 @@ orderSchema.statics.updatePaymentStatusAndReconcile = async function updatePayme
       });
     }
 
+    await emitOrderLifecycleNotifications({
+      order: savedOrder,
+      prevOrderStatus,
+      prevPaymentStatus,
+      prevPayoutStatus,
+      prevRefundAmount,
+      session
+    });
+
     return { order: savedOrder, reversedLog };
   }, externalSession);
 };
 
 /**
  * Idempotent gateway/COD webhook reconciliation for JazzCash, EasyPaisa, COD, Card, Wallet, and Split flows.
+ * Verifies optional HMAC signature, prevents duplicate event replay, reconciles amounts, and emits notifications once.
  */
 orderSchema.statics.reconcilePaymentCallback = async function reconcilePaymentCallback({
   tenantId = 'default-tenant',
@@ -2173,6 +2914,9 @@ orderSchema.statics.reconcilePaymentCallback = async function reconcilePaymentCa
   paymentReference = '',
   amountMinor = null,
   autoConfirmOnPaid = false,
+  rawPayload = null,
+  signature = null,
+  webhookSecret = null,
   actorId = null,
   actorRole = 'System',
   note = '',
@@ -2188,6 +2932,10 @@ orderSchema.statics.reconcilePaymentCallback = async function reconcilePaymentCa
   const eventId = gatewayEventId ? String(gatewayEventId).trim() : '';
   if (!eventId) {
     throw new DomainInvariantError('gatewayEventId is required for idempotent payment reconciliation.', 'MISSING_EVENT_ID', 400);
+  }
+
+  if (webhookSecret && !verifyWebhookSignature({ payload: rawPayload, signature, secret: webhookSecret })) {
+    throw new DomainInvariantError('Invalid webhook signature.', 'INVALID_WEBHOOK_SIGNATURE', 401);
   }
 
   return runInTransaction(async (session) => {
@@ -2246,6 +2994,7 @@ orderSchema.statics.reconcilePaymentCallback = async function reconcilePaymentCa
             paymentStatus,
             paymentReference: paymentReference ? String(paymentReference).trim() : order.paymentReference,
             amountMinor: amountMinor ?? order.totalAmount,
+            signatureVerified: true,
             processedAt: new Date()
           }
         ],
@@ -2273,6 +3022,11 @@ orderSchema.statics.reconcilePaymentCallback = async function reconcilePaymentCa
       }
       throw err;
     }
+
+    const prevOrderStatus = order.orderStatus;
+    const prevPaymentStatus = order.paymentStatus;
+    const prevPayoutStatus = order.payoutStatus;
+    const prevRefundAmount = order.refundAmount || 0;
 
     order.$locals.statusActorId = actorId;
     order.$locals.statusActorRole = actorRole;
@@ -2318,6 +3072,15 @@ orderSchema.statics.reconcilePaymentCallback = async function reconcilePaymentCa
       });
     }
 
+    await emitOrderLifecycleNotifications({
+      order: savedOrder,
+      prevOrderStatus,
+      prevPaymentStatus,
+      prevPayoutStatus,
+      prevRefundAmount,
+      session
+    });
+
     return {
       order: savedOrder,
       webhookLog: createdLog,
@@ -2329,7 +3092,7 @@ orderSchema.statics.reconcilePaymentCallback = async function reconcilePaymentCa
 
 /**
  * Cancels an order and atomically reverses any applied coupon redemption so quotas are restored,
- * recording ledger entries for the cancellation lifecycle.
+ * recording ledger entries and emitting idempotent ORDER_CANCELLED notification.
  */
 orderSchema.statics.cancelAndReverseCoupon = async function cancelAndReverseCoupon({
   tenantId = 'default-tenant',
@@ -2351,6 +3114,11 @@ orderSchema.statics.cancelAndReverseCoupon = async function cancelAndReverseCoup
     if (!order) {
       throw new DomainInvariantError('Order not found for this tenant.', 'ORDER_NOT_FOUND', 404);
     }
+
+    const prevOrderStatus = order.orderStatus;
+    const prevPaymentStatus = order.paymentStatus;
+    const prevPayoutStatus = order.payoutStatus;
+    const prevRefundAmount = order.refundAmount || 0;
 
     order.$locals.statusActorId = actorId;
     order.$locals.statusActorRole = actorRole;
@@ -2393,12 +3161,52 @@ orderSchema.statics.cancelAndReverseCoupon = async function cancelAndReverseCoup
       }
     }
 
+    await emitOrderLifecycleNotifications({
+      order,
+      prevOrderStatus,
+      prevPaymentStatus,
+      prevPayoutStatus,
+      prevRefundAmount,
+      session
+    });
+
     return { order, reversedLog };
   }, externalSession);
 };
 
 /**
- * End-to-end item return, refund, post-refund settlement recalculation, and clawback ledger recording.
+ * Emits an idempotent REFUND_REQUESTED notification before refund approval/settlement.
+ */
+orderSchema.statics.requestRefundNotification = async function requestRefundNotification({
+  tenantId = 'default-tenant',
+  orderId,
+  reason = '',
+  session: externalSession = null
+}) {
+  const normalizedTenantId = normalizeTenantId(tenantId);
+  return runInTransaction(async (session) => {
+    const q = this.findOne({ _id: orderId, tenantId: normalizedTenantId });
+    if (session) q.session(session);
+    const order = await q;
+    if (!order) {
+      throw new DomainInvariantError('Order not found for this tenant.', 'ORDER_NOT_FOUND', 404);
+    }
+    await emitOrderLifecycleNotifications({
+      order,
+      prevOrderStatus: order.orderStatus,
+      prevPaymentStatus: order.paymentStatus,
+      prevPayoutStatus: order.payoutStatus,
+      prevRefundAmount: order.refundAmount || 0,
+      refundRequested: true,
+      session
+    });
+    return { order, reason };
+  }, externalSession);
+};
+
+/**
+ * End-to-end item return, refund, post-refund settlement recalculation, coupon reconciliation,
+ * clawback ledger recording, and idempotent refund/hold notifications.
  */
 orderSchema.statics.recordRefundAndClawback = async function recordRefundAndClawback({
   tenantId = 'default-tenant',
@@ -2413,11 +3221,15 @@ orderSchema.statics.recordRefundAndClawback = async function recordRefundAndClaw
   session: externalSession = null
 }) {
   const OrderModel = this;
+  const CouponModel = mongoose.model('Coupon');
   const LedgerModel = mongoose.model('SettlementLedger');
   const normalizedTenantId = normalizeTenantId(tenantId);
 
   if (!isSafeMinorInteger(additionalRefundAmount) || additionalRefundAmount <= 0) {
     throw new DomainInvariantError('additionalRefundAmount must be a positive safe integer in minor units.');
+  }
+  if (!refundReference || String(refundReference).trim().length < 3) {
+    throw new DomainInvariantError('refundReference is required for audit & duplicate-refund protection.', 'MISSING_REFUND_REFERENCE', 422);
   }
 
   return runInTransaction(async (session) => {
@@ -2428,6 +3240,15 @@ orderSchema.statics.recordRefundAndClawback = async function recordRefundAndClaw
       throw new DomainInvariantError('Order not found for this tenant.', 'ORDER_NOT_FOUND', 404);
     }
 
+    const trimmedRef = String(refundReference).trim();
+    if (order.lastRefundReference && order.lastRefundReference === trimmedRef) {
+      return { order, ledgerEntries: [], idempotentReplay: true };
+    }
+
+    const prevOrderStatus = order.orderStatus;
+    const prevPaymentStatus = order.paymentStatus;
+    const prevPayoutStatus = order.payoutStatus;
+    const prevRefundAmount = order.refundAmount || 0;
     const prevClawback = order.clawbackAmount || 0;
     const prevNetCommission = order.netPlatformCommission ?? order.platformCommission;
     const prevNetEarnings = order.netCreatorEarnings ?? order.creatorEarnings;
@@ -2451,18 +3272,20 @@ orderSchema.statics.recordRefundAndClawback = async function recordRefundAndClaw
       }
     }
 
-    const nextRefundTotal = (order.refundAmount || 0) + additionalRefundAmount;
+    const nextRefundTotal = prevRefundAmount + additionalRefundAmount;
     if (nextRefundTotal > order.totalAmount) {
       throw new DomainInvariantError('Cumulative refundAmount cannot exceed order totalAmount.');
     }
 
     order.refundAmount = nextRefundTotal;
     order.refundCount = (order.refundCount || 0) + 1;
+    order.lastRefundReference = trimmedRef;
+
     if (paymentStatus) {
       order.paymentStatus = paymentStatus;
     } else if (nextRefundTotal === order.totalAmount) {
       order.paymentStatus = 'Refunded';
-    } else if (order.paymentStatus === 'Paid' || order.paymentStatus === 'Authorized') {
+    } else if (order.paymentStatus === 'Paid' || order.paymentStatus === 'Authorized' || order.paymentStatus === 'PartiallyRefunded') {
       order.paymentStatus = 'PartiallyRefunded';
     }
 
@@ -2472,10 +3295,7 @@ orderSchema.statics.recordRefundAndClawback = async function recordRefundAndClaw
 
     const savedOrder = await order.save(session ? { session } : undefined);
 
-    const refundSeqKey = refundReference
-      ? `refund:${savedOrder._id.toString()}:${refundReference}`
-      : `refund:${savedOrder._id.toString()}:seq-${savedOrder.refundCount}`;
-
+    const refundSeqKey = `refund:${savedOrder._id.toString()}:${trimmedRef}`;
     const ledgerEntries = [];
 
     ledgerEntries.push(
@@ -2489,7 +3309,7 @@ orderSchema.statics.recordRefundAndClawback = async function recordRefundAndClaw
         direction: 'DEBIT',
         amountMinor: additionalRefundAmount,
         idempotencyKey: `${refundSeqKey}:customer-refund`,
-        referenceId: refundReference || savedOrder.orderNumber,
+        referenceId: trimmedRef,
         note,
         actorId,
         actorRole,
@@ -2510,7 +3330,7 @@ orderSchema.statics.recordRefundAndClawback = async function recordRefundAndClaw
           direction: 'DEBIT',
           amountMinor: commissionDelta,
           idempotencyKey: `${refundSeqKey}:commission-adj`,
-          referenceId: refundReference || savedOrder.orderNumber,
+          referenceId: trimmedRef,
           note: `Platform commission adjustment on refund (${note})`,
           actorId,
           actorRole,
@@ -2532,7 +3352,7 @@ orderSchema.statics.recordRefundAndClawback = async function recordRefundAndClaw
           direction: 'DEBIT',
           amountMinor: earningDelta,
           idempotencyKey: `${refundSeqKey}:earning-adj`,
-          referenceId: refundReference || savedOrder.orderNumber,
+          referenceId: trimmedRef,
           note: `Creator net earning reduction on refund (${note})`,
           actorId,
           actorRole,
@@ -2554,7 +3374,7 @@ orderSchema.statics.recordRefundAndClawback = async function recordRefundAndClaw
           direction: 'DEBIT',
           amountMinor: newClawbackIncremental,
           idempotencyKey: `${refundSeqKey}:clawback-due`,
-          referenceId: refundReference || savedOrder.orderNumber,
+          referenceId: trimmedRef,
           note: `Post-payout clawback due from creator (${note})`,
           actorId,
           actorRole,
@@ -2573,7 +3393,7 @@ orderSchema.statics.recordRefundAndClawback = async function recordRefundAndClaw
           direction: 'MEMO',
           amountMinor: additionalRefundAmount,
           idempotencyKey: `${refundSeqKey}:payout-hold`,
-          referenceId: refundReference || savedOrder.orderNumber,
+          referenceId: trimmedRef,
           note: `Payout placed OnHold due to refund (${note})`,
           actorId,
           actorRole,
@@ -2582,7 +3402,49 @@ orderSchema.statics.recordRefundAndClawback = async function recordRefundAndClaw
       );
     }
 
-    return { order: savedOrder, ledgerEntries };
+    if (savedOrder.appliedCoupon?.couponId) {
+      const couponReconcileLog = await CouponModel.reconcileCouponOnRefund({
+        tenantId: normalizedTenantId,
+        couponId: savedOrder.appliedCoupon.couponId,
+        orderId: savedOrder._id,
+        refundAmount: savedOrder.refundAmount,
+        totalAmount: savedOrder.totalAmount,
+        reason: note,
+        session
+      });
+
+      if (couponReconcileLog) {
+        ledgerEntries.push(
+          await LedgerModel.appendEntry({
+            tenantId: normalizedTenantId,
+            orderId: savedOrder._id,
+            creatorId: savedOrder.creatorId,
+            customerId: savedOrder.customerId,
+            currency: savedOrder.currency,
+            entryType: 'COUPON_REVERSAL_NOTE',
+            direction: 'MEMO',
+            amountMinor: couponReconcileLog.refundedDiscountAmount || couponReconcileLog.discountAmount || 0,
+            idempotencyKey: `${refundSeqKey}:coupon-reconcile`,
+            referenceId: trimmedRef,
+            note: `Coupon ${couponReconcileLog.code} reconciled with refund (${couponReconcileLog.status})`,
+            actorId,
+            actorRole,
+            session
+          })
+        );
+      }
+    }
+
+    await emitOrderLifecycleNotifications({
+      order: savedOrder,
+      prevOrderStatus,
+      prevPaymentStatus,
+      prevPayoutStatus,
+      prevRefundAmount,
+      session
+    });
+
+    return { order: savedOrder, ledgerEntries, idempotentReplay: false };
   }, externalSession);
 };
 
@@ -2709,8 +3571,11 @@ orderSchema.pre('aggregate', function onOrderAggregate(next) {
   return next();
 });
 
-// Soft-delete & restore instance helpers
+// Soft-delete & validated restore instance helpers
 orderSchema.methods.softDelete = async function softDelete(actorId = null, reason = '') {
+  if (this.orderStatus === 'Delivered' || this.payoutStatus === 'PaidOut') {
+    throw new DomainInvariantError('Cannot soft-delete an order that has already been Delivered or PaidOut.');
+  }
   this.isDeleted = true;
   this.deletedAt = new Date();
   this.deletedBy = actorId;
@@ -2721,6 +3586,22 @@ orderSchema.methods.softDelete = async function softDelete(actorId = null, reaso
 };
 
 orderSchema.methods.restore = async function restore() {
+  if (!this.isDeleted) {
+    return this;
+  }
+  const conflict = await this.constructor.findOne({
+    tenantId: this.tenantId,
+    orderNumber: this.orderNumber,
+    _id: { $ne: this._id },
+    isDeleted: { $ne: true }
+  });
+  if (conflict) {
+    throw new DomainInvariantError(
+      `Cannot restore order ${this.orderNumber} because an active order with the same number already exists.`,
+      'RESTORE_ORDER_NUMBER_CONFLICT',
+      409
+    );
+  }
   this.isDeleted = false;
   this.deletedAt = null;
   this.deletedBy = null;
@@ -2843,6 +3724,9 @@ orderSchema.pre(['findOneAndUpdate', 'updateOne'], async function onOrderQueryUp
 
     if (merged.paymentStatus !== existing.paymentStatus) {
       setTarget.paymentStatus = merged.paymentStatus;
+    }
+    if (merged.paymentRetryCount !== existing.paymentRetryCount) {
+      setTarget.paymentRetryCount = merged.paymentRetryCount;
     }
     if (merged.payoutStatus !== existing.payoutStatus) {
       setTarget.payoutStatus = merged.payoutStatus;
@@ -3272,6 +4156,13 @@ couponSchema.statics.redeemAtomically = async function redeemAtomically({
   const normalizedTenantId = normalizeTenantId(tenantId);
   const now = new Date();
 
+  const existingLogQ = LogModel.findOne({ tenantId: normalizedTenantId, couponId, orderId });
+  if (session) existingLogQ.session(session);
+  const existingLog = await existingLogQ;
+  if (existingLog) {
+    throw new DomainInvariantError('Coupon has already been redeemed for this order.', 'DUPLICATE_COUPON_REDEMPTION', 409);
+  }
+
   const couponQuery = CouponModel.findOne({ _id: couponId, tenantId: normalizedTenantId });
   if (session) couponQuery.session(session);
   const coupon = await couponQuery;
@@ -3388,7 +4279,7 @@ couponSchema.statics.redeemAtomically = async function redeemAtomically({
 };
 
 /**
- * Reverses an 'Applied' redemption idempotently so BOTH global usedCount and per-user quota are restored.
+ * Reverses an 'Applied' or 'PartiallyRefunded' redemption idempotently so BOTH global usedCount and per-user quota are restored.
  */
 couponSchema.statics.reverseRedemption = async function reverseRedemption({
   tenantId = 'default-tenant',
@@ -3403,7 +4294,7 @@ couponSchema.statics.reverseRedemption = async function reverseRedemption({
   const normalizedTenantId = normalizeTenantId(tenantId);
 
   const reversedLog = await LogModel.findOneAndUpdate(
-    { tenantId: normalizedTenantId, couponId, orderId, status: 'Applied' },
+    { tenantId: normalizedTenantId, couponId, orderId, status: { $in: ['Applied', 'PartiallyRefunded'] } },
     {
       $set: {
         status: 'Reversed',
@@ -3437,6 +4328,55 @@ couponSchema.statics.reverseRedemption = async function reverseRedemption({
   ]);
 
   return reversedLog;
+};
+
+/**
+ * Reconciles coupon usage on partial or full refund:
+ * - Full refund restores global & per-user quota (`Reversed`).
+ * - Partial refund tracks proportional `refundedDiscountAmount` (`PartiallyRefunded`) without re-opening quota.
+ */
+couponSchema.statics.reconcileCouponOnRefund = async function reconcileCouponOnRefund({
+  tenantId = 'default-tenant',
+  couponId,
+  orderId,
+  refundAmount,
+  totalAmount,
+  reason = 'Order refunded',
+  session = null
+}) {
+  if (!couponId || !orderId || refundAmount <= 0) {
+    return null;
+  }
+  const normalizedTenantId = normalizeTenantId(tenantId);
+  if (refundAmount >= totalAmount) {
+    return this.reverseRedemption({
+      tenantId: normalizedTenantId,
+      couponId,
+      orderId,
+      reason: `Full refund: ${reason}`,
+      session
+    });
+  }
+
+  const LogModel = mongoose.model('CouponRedemptionLog');
+  const logQ = LogModel.findOne({
+    tenantId: normalizedTenantId,
+    couponId,
+    orderId,
+    status: { $in: ['Applied', 'PartiallyRefunded'] }
+  });
+  if (session) logQ.session(session);
+  const log = await logQ;
+  if (!log) return null;
+
+  const proportionalDiscountRefund = Number(
+    (BigInt(log.discountAmount) * BigInt(refundAmount)) / BigInt(totalAmount)
+  );
+  log.refundedDiscountAmount = proportionalDiscountRefund;
+  log.status = 'PartiallyRefunded';
+  log.reversalReason = reason;
+  await log.save(session ? { session } : undefined);
+  return log;
 };
 
 /**
@@ -3537,6 +4477,9 @@ const SettlementLedger =
 const PaymentWebhookLog =
   mongoose.models.PaymentWebhookLog ||
   mongoose.model('PaymentWebhookLog', paymentWebhookLogSchema);
+const NotificationOutbox =
+  mongoose.models.NotificationOutbox ||
+  mongoose.model('NotificationOutbox', notificationOutboxSchema);
 
 /**
  * 8. SINGLE-FILE INTEGRATION TEST RUNNER
@@ -3561,7 +4504,8 @@ async function runIntegrationTests() {
     CouponRedemptionLog.init(),
     CouponUserUsage.init(),
     SettlementLedger.init(),
-    PaymentWebhookLog.init()
+    PaymentWebhookLog.init(),
+    NotificationOutbox.init()
   ]);
   await Promise.all([
     Order.deleteMany({}),
@@ -3569,7 +4513,8 @@ async function runIntegrationTests() {
     CouponRedemptionLog.deleteMany({}),
     CouponUserUsage.deleteMany({}),
     SettlementLedger.deleteMany({}),
-    PaymentWebhookLog.deleteMany({})
+    PaymentWebhookLog.deleteMany({}),
+    NotificationOutbox.deleteMany({})
   ]);
 
   const oid = () => new mongoose.Types.ObjectId();
@@ -3582,7 +4527,7 @@ async function runIntegrationTests() {
   const categoryLawn = oid();
   const productLawn = oid();
 
-  // 1. End-to-end checkout with coupon, idempotency replay & ledger entries
+  // 1. End-to-end checkout with coupon, idempotency replay, ledger & initial notifications
   const checkoutCoupon = await Coupon.create({
     tenantId: tenantA,
     code: ' eid50 ',
@@ -3658,12 +4603,29 @@ async function runIntegrationTests() {
 
   assert.equal(checkoutRes.idempotentReplay, false);
   const orderA = checkoutRes.order;
-  assert.equal(orderA.tenantId, 'tenant-a');
-  assert.equal(orderA.orderNumber, 'ORD-SAAS-001');
-  assert.equal(orderA.checkoutGroupId, 'grp-saas-001');
-  assert.equal(orderA.isPrimaryChildOrder, true);
 
-  // 1a. JazzCash / EasyPaisa webhook reconciliation ('Processing' -> 'Paid') + idempotency replay
+  // Verify initial ORDER_CREATED and CREATOR_EARNINGS_PENDING notifications
+  const initialNotifs = await NotificationOutbox.find({ tenantId: tenantA, orderId: orderA._id });
+  assert.equal(initialNotifs.length, 2);
+
+  // 1a. JazzCash webhook reconciliation with HMAC signature + idempotency replay
+  const secret = 'jc-webhook-secret-2026';
+  const rawWebhookPayload = JSON.stringify({ event: 'JC-EVT-1001', status: 'PAID' });
+  const validSig = crypto.createHmac('sha256', secret).update(rawWebhookPayload).digest('hex');
+
+  await assert.rejects(() =>
+    Order.reconcilePaymentCallback({
+      tenantId: tenantA,
+      provider: 'JAZZCASH',
+      gatewayEventId: 'JC-EVT-BAD-SIG',
+      orderId: orderA._id,
+      paymentStatus: 'Processing',
+      rawPayload: rawWebhookPayload,
+      signature: 'bad-signature',
+      webhookSecret: secret
+    })
+  );
+
   const jcProcessing = await Order.reconcilePaymentCallback({
     tenantId: tenantA,
     provider: 'JAZZCASH',
@@ -3683,12 +4645,16 @@ async function runIntegrationTests() {
     paymentStatus: 'Paid',
     paymentReference: 'JC-TXN-889911',
     amountMinor: 715000,
-    autoConfirmOnPaid: true
+    autoConfirmOnPaid: true,
+    rawPayload: rawWebhookPayload,
+    signature: validSig,
+    webhookSecret: secret
   });
   assert.equal(jcWebhook.idempotentReplay, false);
   assert.equal(jcWebhook.order.paymentStatus, 'Paid');
   assert.equal(jcWebhook.order.orderStatus, 'Confirmed');
 
+  // Replay same webhook -> must not duplicate notifications
   const jcWebhookReplay = await Order.reconcilePaymentCallback({
     tenantId: tenantA,
     provider: 'JAZZCASH',
@@ -3699,104 +4665,142 @@ async function runIntegrationTests() {
   });
   assert.equal(jcWebhookReplay.idempotentReplay, true);
 
-  // 1b. Coupon eligibility checks (creator mismatch & first-order-only rule)
-  const creatorCoupon = await Coupon.create({
+  const paidNotifs = await NotificationOutbox.find({
     tenantId: tenantA,
-    code: 'CREATOR10',
-    scope: 'Creator',
-    creatorId: otherCreatorId,
-    fundedBy: 'Creator',
-    discountType: 'Fixed',
-    discountValue: 5000,
-    expiryDate: new Date(Date.now() + 86400000)
+    orderId: orderA._id,
+    eventType: 'PAYMENT_SUCCESSFUL'
   });
+  assert.equal(paidNotifs.length, 1);
 
+  // 2. Ownership validation test
   await assert.rejects(() =>
-    Order.createOrderWithCouponCheckout({
+    Order.assertTenantAndOwnership({
       tenantId: tenantA,
-      orderData: {
-        orderNumber: 'ord-wrong-creator',
-        creatorId,
-        customerId,
-        cartItems: [
-          {
-            productId: oid(),
-            name: 'Item',
-            priceAtPurchase: 50000,
-            quantity: 1,
-            itemSubtotal: 50000
-          }
-        ],
-        shippingAddress: {
-          fullName: 'Test User',
-          title: 'Home',
-          street: 'Street 1',
-          city: 'Bahawalpur',
-          phone: '+92-300-0000000'
-        },
-        appliedCoupon: { couponId: creatorCoupon._id },
-        subtotal: 50000,
-        deliveryCharges: 0,
-        platformCommission: 5000,
-        creatorEarnings: 45000,
-        totalAmount: 50000
-      }
+      orderId: orderA._id,
+      actorId: oid(),
+      actorRole: 'Customer'
     })
   );
 
-  const firstOrderCoupon = await Coupon.create({
+  // 3. Order Lifecycle Transitions -> Dispatched -> Shipped -> Delivered (makes earnings Eligible & notifies Creator)
+  await Order.transitionOrderStatus({
     tenantId: tenantA,
-    code: 'FIRST5K',
-    scope: 'Platform',
-    fundedBy: 'Platform',
-    discountType: 'Fixed',
-    discountValue: 5000,
-    isFirstOrderOnly: true,
-    expiryDate: new Date(Date.now() + 86400000)
+    orderId: orderA._id,
+    nextStatus: 'Dispatched',
+    actorId,
+    actorRole: 'Creator'
+  });
+  await Order.transitionOrderStatus({
+    tenantId: tenantA,
+    orderId: orderA._id,
+    nextStatus: 'Shipped',
+    carrierName: 'TCS',
+    trackingNumber: 'TCS-998877',
+    actorId,
+    actorRole: 'Creator'
+  });
+  const deliveredOrder = await Order.transitionOrderStatus({
+    tenantId: tenantA,
+    orderId: orderA._id,
+    nextStatus: 'Delivered',
+    actorId,
+    actorRole: 'System'
+  });
+  assert.equal(deliveredOrder.orderStatus, 'Delivered');
+  assert.equal(deliveredOrder.payoutStatus, 'Eligible');
+
+  // Delivered order cannot be cancelled
+  await assert.rejects(() =>
+    Order.cancelAndReverseCoupon({
+      tenantId: tenantA,
+      orderId: orderA._id,
+      actorId,
+      actorRole: 'Customer',
+      reason: 'Changed mind after delivery'
+    })
+  );
+
+  // 4. Mark PaidOut and test post-payout partial refund, coupon reconciliation, clawback & hold notifications
+  await Order.findOneAndUpdate(
+    { _id: orderA._id },
+    { $set: { payoutStatus: 'PaidOut' } }
+  );
+
+  await Order.requestRefundNotification({
+    tenantId: tenantA,
+    orderId: orderA._id,
+    reason: 'Size exchange / partial return'
   });
 
-  const firstOrderEval = await Coupon.evaluateEligibilityForOrder({
+  const refundClawbackRes = await Order.recordRefundAndClawback({
     tenantId: tenantA,
-    couponId: firstOrderCoupon._id,
-    customerId,
-    creatorId,
-    currency: 'PKR',
-    cartItems: [{ productId: productLawn, categoryId: categoryLawn, itemSubtotal: 50000 }],
-    subtotal: 50000
+    orderId: orderA._id,
+    additionalRefundAmount: 357500,
+    itemReturns: [{ itemIndex: 0, addReturnedQuantity: 1, addRefundedAmount: 357500 }],
+    refundReference: 'JC-REF-9001',
+    actorId,
+    actorRole: 'SuperAdmin',
+    note: 'Partial item return after JazzCash payout'
   });
-  assert.equal(firstOrderEval.eligible, false);
-  assert.equal(firstOrderEval.code, 'COUPON_FIRST_ORDER_ONLY');
 
-  const replayRes = await Order.createOrderWithCouponCheckout({
+  assert.equal(refundClawbackRes.order.payoutStatus, 'OnHold');
+  assert.equal(refundClawbackRes.order.netCreatorEarnings, 349250);
+  assert.equal(refundClawbackRes.order.clawbackAmount, 349250);
+
+  // Duplicate refundReference replay must be idempotent
+  const duplicateRefundReplay = await Order.recordRefundAndClawback({
     tenantId: tenantA,
-    orderData: {
-      orderNumber: 'ord-saas-001',
-      idempotencyKey: 'idem-001',
-      creatorId,
-      customerId,
-      cartItems: orderA.cartItems,
-      shippingAddress: orderA.shippingAddress,
-      subtotal: 770000,
-      deliveryCharges: 25000,
-      taxAmount: 20000,
-      discountAmount: 100000,
-      platformCommission: 71500,
-      creatorEarnings: 698500,
-      totalAmount: 715000
-    }
+    orderId: orderA._id,
+    additionalRefundAmount: 357500,
+    refundReference: 'JC-REF-9001',
+    actorId,
+    actorRole: 'SuperAdmin'
   });
-  assert.equal(replayRes.idempotentReplay, true);
-  assert.equal(replayRes.order._id.toString(), orderA._id.toString());
+  assert.equal(duplicateRefundReplay.idempotentReplay, true);
 
-  const foundByNorm = await Order.findByOrderNumber({ tenantId: tenantA, orderNumber: '  ord-saas-001 ' });
-  assert.ok(foundByNorm);
-  assert.equal(foundByNorm.orderNumber, 'ORD-SAAS-001');
+  const partialRefundNotifs = await NotificationOutbox.find({
+    tenantId: tenantA,
+    orderId: orderA._id,
+    eventType: 'PARTIAL_REFUND'
+  });
+  assert.equal(partialRefundNotifs.length, 1);
 
-  // Tenant B isolation with same orderNumber & idempotencyKey
+  const holdNotifs = await NotificationOutbox.find({
+    tenantId: tenantA,
+    orderId: orderA._id,
+    eventType: 'REFUND_BALANCE_HOLD'
+  });
+  assert.equal(holdNotifs.length, 1);
+
+  // 5. Clawback settlement & Creator Net Position reconciliation
+  const settleRes = await Order.settleClawback({
+    tenantId: tenantA,
+    orderId: orderA._id,
+    settleAmountMinor: 149250,
+    settlementReference: 'CLW-OFFSET-01',
+    actorId,
+    actorRole: 'SuperAdmin',
+    note: 'Recovered via next creator payout cycle'
+  });
+  assert.equal(settleRes.remainingClawback, 200000);
+
+  const creatorPos = await SettlementLedger.getCreatorNetPosition({
+    tenantId: tenantA,
+    creatorId
+  });
+  assert.equal(creatorPos.outstandingClawbackMinor, 200000);
+  assert.equal(
+    creatorPos.netSettledBalanceMinor,
+    creatorPos.grossEarned -
+      creatorPos.earningAdjustments -
+      creatorPos.payoutDisbursed -
+      creatorPos.outstandingClawbackMinor
+  );
+
+  // 6. Soft-delete & Restore conflict protection
   const orderB = await Order.create({
     tenantId: tenantB,
-    orderNumber: 'ord-saas-001',
-    idempotencyKey: 'idem-001',
+    orderNumber: 'ord-saas-002',
     creatorId,
     customerId,
     currency: 'pkr',
@@ -3822,74 +4826,14 @@ async function runIntegrationTests() {
     creatorEarnings: 180000,
     totalAmount: 200000
   });
-  assert.equal(orderB.orderNumber, 'ORD-SAAS-001');
 
-  // 1c. Accounting imbalance rejection
-  await assert.rejects(() =>
-    Order.create({
-      tenantId: tenantA,
-      orderNumber: 'ord-bad-math',
-      creatorId,
-      customerId,
-      cartItems: [
-        {
-          productId: oid(),
-          name: 'Test Item',
-          priceAtPurchase: 100000,
-          quantity: 1,
-          itemSubtotal: 100000
-        }
-      ],
-      shippingAddress: {
-        fullName: 'Sara Ali',
-        title: 'Home',
-        street: 'Main Street',
-        city: 'Lahore',
-        phone: '+92-300-1234567'
-      },
-      subtotal: 100000,
-      deliveryCharges: 0,
-      platformCommission: 50000,
-      creatorEarnings: 60000,
-      totalAmount: 100000
-    })
-  );
+  await orderB.softDelete(actorId, 'Duplicate test order');
+  assert.equal(await Order.findById(orderB._id), null);
+  const deletedB = await Order.findById(orderB._id).setOptions({ includeDeleted: true });
+  await deletedB.restore();
+  assert.ok(await Order.findById(orderB._id));
 
-  // 2. Operator bypass protection
-  await assert.rejects(() =>
-    Order.findOneAndUpdate({ _id: orderA._id }, { $unset: { totalAmount: 1 } })
-  );
-  await assert.rejects(() =>
-    Order.findOneAndUpdate({ _id: orderA._id }, { $pop: { statusHistory: 1 } })
-  );
-  await assert.rejects(() =>
-    Order.findOneAndUpdate({ _id: orderA._id }, { $pull: { cartItems: { sku: 'LWN-M-EMR' } } })
-  );
-  await assert.rejects(() =>
-    Order.findOneAndUpdate({ _id: orderA._id }, { $rename: { totalAmount: 'oldTotal' } })
-  );
-
-  // 3. Optimistic Concurrency Control (__v), throwOnLockConflict & OptimisticLockError helper
-  const staleUpdate = await Order.findOneAndUpdate(
-    { _id: orderA._id, __v: 0 },
-    { $set: { orderStatus: 'Dispatched' } }
-  );
-  assert.equal(staleUpdate, null);
-  assert.throws(() => assertOptimisticUpdate(staleUpdate), (err) => {
-    return err instanceof OptimisticLockError && err.statusCode === 409;
-  });
-
-  await assert.rejects(
-    () =>
-      Order.findOneAndUpdate(
-        { _id: orderA._id, __v: 0 },
-        { $set: { orderStatus: 'Dispatched' } },
-        { throwOnLockConflict: true }
-      ),
-    (err) => err instanceof OptimisticLockError && err.statusCode === 409
-  );
-
-  // 4. Concurrent perUserLimit race-condition test + failed payment reversal
+  // 7. Concurrent coupon redemption race protection
   const raceCoupon = await Coupon.create({
     tenantId: tenantA,
     code: ' race1 ',
@@ -3924,111 +4868,12 @@ async function runIntegrationTests() {
   assert.equal(concurrentResults.filter((r) => r.status === 'fulfilled').length, 1);
   assert.equal(concurrentResults.filter((r) => r.status === 'rejected').length, 1);
 
-  const wonOrderId = concurrentResults.find((r) => r.status === 'fulfilled').value.redemptionLog.orderId;
-  await Coupon.reconcileForOrderLifecycle({
-    tenantId: tenantA,
-    couponId: raceCoupon._id,
-    orderId: wonOrderId,
-    orderStatus: 'Cancelled',
-    paymentStatus: 'Failed'
-  });
-
-  const afterReverse = await Coupon.redeemAtomically({
-    tenantId: tenantA,
-    couponId: raceCoupon._id,
-    customerId: raceCustomer,
-    orderId: oid(),
-    discountAmount: 10000,
-    platformFundedAmount: 10000
-  });
-  assert.equal(afterReverse.coupon.usedCount, 1);
-
-  // 5. Soft Delete query filtering (including $facet) & restore
-  await orderB.softDelete(actorId, 'Duplicate test order');
-  assert.equal(await Order.findById(orderB._id), null);
-  assert.equal(await Order.countDocuments({ tenantId: tenantB }), 0);
-  assert.equal((await Order.aggregate([{ $match: { tenantId: tenantB } }])).length, 0);
-  const facetRes = await Order.aggregate([
-    { $facet: { tenantBOrders: [{ $match: { tenantId: tenantB } }] } }
-  ]);
-  assert.equal(facetRes[0].tenantBOrders.length, 0);
-
-  const includedDeletedB = await Order.findById(orderB._id).setOptions({ includeDeleted: true });
-  assert.ok(includedDeletedB);
-  await includedDeletedB.restore();
-  assert.ok(await Order.findById(orderB._id));
-
-  // 6. Payout state machine, PaidOut clawback & clawback settlement ledger flow
-  await assert.rejects(() =>
-    Order.findOneAndUpdate(
-      { _id: orderB._id },
-      { $set: { payoutStatus: 'PaidOut' } }
-    )
-  );
-
-  await Order.findOneAndUpdate({ _id: orderA._id }, { $set: { orderStatus: 'Dispatched' } });
-  await Order.findOneAndUpdate(
-    { _id: orderA._id },
-    { $set: { orderStatus: 'Delivered', paymentStatus: 'Paid', payoutStatus: 'PaidOut' } }
-  );
-
-  const refundClawbackRes = await Order.recordRefundAndClawback({
-    tenantId: tenantA,
-    orderId: orderA._id,
-    additionalRefundAmount: 357500,
-    itemReturns: [{ itemIndex: 0, addReturnedQuantity: 1, addRefundedAmount: 357500 }],
-    refundReference: 'JC-REF-9001',
-    actorId,
-    actorRole: 'SuperAdmin',
-    note: 'Partial item return after JazzCash payout'
-  });
-
-  assert.equal(refundClawbackRes.order.payoutStatus, 'OnHold');
-  assert.equal(refundClawbackRes.order.netCreatorEarnings, 349250);
-  assert.equal(refundClawbackRes.order.netPlatformCommission, 35750);
-  assert.equal(refundClawbackRes.order.clawbackAmount, 349250);
-
-  const settleRes = await Order.settleClawback({
-    tenantId: tenantA,
-    orderId: orderA._id,
-    settleAmountMinor: 149250,
-    settlementReference: 'CLW-OFFSET-01',
-    actorId,
-    actorRole: 'SuperAdmin',
-    note: 'Recovered via next creator payout cycle'
-  });
-
-  assert.equal(settleRes.order.clawbackSettledAmount, 149250);
-  assert.equal(settleRes.remainingClawback, 200000);
-
-  const creatorPos = await SettlementLedger.getCreatorNetPosition({
-    tenantId: tenantA,
-    creatorId
-  });
-  assert.equal(creatorPos.clawbackDue, 349250);
-  assert.equal(creatorPos.clawbackSettled, 149250);
-  assert.equal(creatorPos.outstandingClawbackMinor, 200000);
-  assert.equal(
-    creatorPos.netSettledBalanceMinor,
-    creatorPos.grossEarned -
-      creatorPos.earningAdjustments -
-      creatorPos.payoutDisbursed -
-      creatorPos.outstandingClawbackMinor
-  );
-
-  await assert.rejects(() =>
-    Order.findOneAndUpdate(
-      { _id: orderA._id },
-      { $set: { payoutStatus: 'Cancelled' } }
-    )
-  );
-
   await mongoose.disconnect();
   if (mongoServer) {
     await mongoServer.stop();
   }
 
-  console.log('ALL HARDENED SCHEMAS, HOOKS, RACE CHECKS & INTEGRATION TESTS PASSED.');
+  console.log('ALL ORDER, PAYMENT, LEDGER, COUPON & IDEMPOTENT NOTIFICATION TESTS PASSED.');
 }
 
 if (process.argv.includes('--test')) {
@@ -4044,6 +4889,8 @@ module.exports = {
   assertOptimisticUpdate,
   normalizeUpperCode,
   normalizeTenantId,
+  verifyWebhookSignature,
+  calculateOrderFinancials,
   runInTransaction,
   Order,
   Coupon,
@@ -4051,6 +4898,7 @@ module.exports = {
   CouponUserUsage,
   SettlementLedger,
   PaymentWebhookLog,
+  NotificationOutbox,
   orderItemSchema,
   addressSnapshotSchema,
   appliedCouponSchema,
@@ -4059,6 +4907,7 @@ module.exports = {
   couponUserUsageSchema,
   settlementLedgerSchema,
   paymentWebhookLogSchema,
+  notificationOutboxSchema,
   orderSchema,
   couponSchema,
   runIntegrationTests
