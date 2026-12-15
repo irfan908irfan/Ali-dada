@@ -1,6 +1,7 @@
 'use strict';
 
 const mongoose = require('mongoose');
+const { EventEmitter } = require('events');
 
 // --------------------------------------------------
 // 1. Constants & Validation Rules
@@ -10,8 +11,31 @@ const DEFAULT_TENANT_ID = 'default-tenant';
 
 const ALLOWED_ACTOR_MODELS = ['Creator', 'Customer', 'SystemActor'];
 const ALLOWED_ACTOR_ROLES = ['Creator', 'Admin', 'SuperAdmin', 'Customer', 'System'];
-const ALLOWED_TARGET_MODELS = ['Creator', 'Customer', 'Order', 'Product', 'Coupon', 'System'];
-const ALLOWED_RETENTION_CATEGORIES = ['standard', 'financial', 'security', 'compliance', 'critical'];
+
+// Includes 'Payout' so payout targetId & history remain linked to Payout instead of falling back to 'System'
+const ALLOWED_TARGET_MODELS = [
+  'Creator',
+  'Customer',
+  'Order',
+  'Payment',
+  'Refund',
+  'Payout',
+  'Product',
+  'Subscription',
+  'Coupon',
+  'Tenant',
+  'System'
+];
+
+const ALLOWED_RETENTION_CATEGORIES = [
+  'standard',
+  'financial',
+  'security',
+  'compliance',
+  'critical'
+];
+
+const ALLOWED_SEVERITIES = ['info', 'low', 'medium', 'high', 'critical'];
 
 const ACTION_PATTERN = /^(?:[A-Z0-9]{2}|[A-Z0-9][A-Z0-9_.-]{0,98}[A-Z0-9])$/;
 
@@ -29,18 +53,39 @@ const REDACTED_KEYS = new Set([
   'passwd',
   'token',
   'accesstoken',
+  'access_token',
   'refreshtoken',
+  'refresh_token',
   'secret',
+  'clientsecret',
+  'client_secret',
   'authorization',
   'cookie',
+  'setcookie',
   'apikey',
   'api_key',
   'accesskey',
+  'access_key',
+  'secretkey',
+  'secret_key',
   'privatekey',
+  'private_key',
   'credential',
+  'credentials',
   'cardnumber',
+  'card_number',
+  'pan',
+  'iban',
+  'accountnumber',
+  'account_number',
+  'routingnumber',
+  'routing_number',
   'cvv',
-  'securitycode'
+  'cvc',
+  'securitycode',
+  'security_code',
+  'pin',
+  'ssn'
 ]);
 
 const MUTATING_QUERY_OPS = [
@@ -53,6 +98,9 @@ const MUTATING_QUERY_OPS = [
   'deleteMany',
   'findOneAndDelete'
 ];
+
+// Event bus for decoupling AuditLog from Notification services
+const auditNotificationBus = new EventEmitter();
 
 // --------------------------------------------------
 // 2. Helpers: Sanitization & Normalization
@@ -121,7 +169,7 @@ function isSensitiveKey(key) {
   if (REDACTED_KEYS.has(lower)) {
     return true;
   }
-  return /(?:password|passwd|token|secret|authorization|cookie|api.?key|access.?key|private.?key|refresh|credential|card.?number|cvv|security.?code)/i.test(
+  return /(?:password|passwd|token|secret|authorization|cookie|api.?key|access.?key|secret.?key|private.?key|refresh|credential|card.?number|account.?number|routing.?number|iban|cvv|cvc|security.?code|pin|ssn)/i.test(
     lower
   );
 }
@@ -225,8 +273,33 @@ function sanitizeDetails(input, depth = 0, seen = new WeakSet()) {
   return '[UnsupportedObject]';
 }
 
+function normalizeTargetModel(value) {
+  if (typeof value !== 'string') {
+    return '';
+  }
+  const cleaned = stripControlChars(value);
+  const matched = ALLOWED_TARGET_MODELS.find(
+    (model) => model.toLowerCase() === cleaned.toLowerCase()
+  );
+  return matched || '';
+}
+
+function validateTargetScope(doc) {
+  if (!doc.targetModel) {
+    throw new Error('targetModel is required for audit events.');
+  }
+
+  if (doc.targetModel !== 'System') {
+    if (!doc.targetId || !mongoose.Types.ObjectId.isValid(doc.targetId)) {
+      throw new Error(`Valid targetId is required when targetModel is ${doc.targetModel}.`);
+    }
+    doc.targetId = new mongoose.Types.ObjectId(doc.targetId);
+  }
+}
+
 function normalizeCreatorScope(doc) {
   if (doc.creatorId && mongoose.Types.ObjectId.isValid(doc.creatorId)) {
+    doc.creatorId = new mongoose.Types.ObjectId(doc.creatorId);
     return;
   }
 
@@ -235,7 +308,7 @@ function normalizeCreatorScope(doc) {
     doc.targetId &&
     mongoose.Types.ObjectId.isValid(doc.targetId)
   ) {
-    doc.creatorId = doc.targetId;
+    doc.creatorId = new mongoose.Types.ObjectId(doc.targetId);
     return;
   }
 
@@ -244,7 +317,7 @@ function normalizeCreatorScope(doc) {
     doc.actorId &&
     mongoose.Types.ObjectId.isValid(doc.actorId)
   ) {
-    doc.creatorId = doc.actorId;
+    doc.creatorId = new mongoose.Types.ObjectId(doc.actorId);
     return;
   }
 
@@ -278,6 +351,34 @@ function normalizeActorFields(doc) {
   }
 
   throw new Error('Invalid audit actor role.');
+}
+
+function inferDefaultRetentionCategory(doc) {
+  const action = String(doc.action || '');
+  const target = String(doc.targetModel || '');
+
+  if (
+    target === 'Payout' ||
+    target === 'Payment' ||
+    target === 'Refund' ||
+    /(?:PAYOUT|PAYMENT|REFUND|INVOICE|LEDGER|BALANCE|SETTLEMENT)/i.test(action)
+  ) {
+    return 'financial';
+  }
+
+  if (
+    /(?:LOGIN_FAILED|UNAUTHORIZED|FORBIDDEN|SECURITY|SUSPICIOUS|TOKEN|PERMISSION|ROLE|PASSWORD|ACCOUNT_STATUS|LOCKED|BANNED)/i.test(
+      action
+    )
+  ) {
+    return 'security';
+  }
+
+  if (target === 'System' || /(?:SYSTEM_ERROR|WEBHOOK_FAILED|CRASH)/i.test(action)) {
+    return 'critical';
+  }
+
+  return 'standard';
 }
 
 function normalizeMetadata(doc) {
@@ -327,6 +428,49 @@ function normalizeMetadata(doc) {
       };
     });
   }
+
+  if (!isPlainObject(metadata.financial)) {
+    metadata.financial = {};
+  }
+  metadata.financial.amount =
+    typeof metadata.financial.amount === 'number' && Number.isFinite(metadata.financial.amount)
+      ? metadata.financial.amount
+      : null;
+  metadata.financial.currency =
+    typeof metadata.financial.currency === 'string'
+      ? stripControlChars(metadata.financial.currency).toUpperCase().slice(0, 10)
+      : '';
+  metadata.financial.referenceId =
+    typeof metadata.financial.referenceId === 'string'
+      ? stripControlChars(metadata.financial.referenceId).slice(0, 120)
+      : '';
+  metadata.financial.provider =
+    typeof metadata.financial.provider === 'string'
+      ? stripControlChars(metadata.financial.provider).slice(0, 60)
+      : '';
+  metadata.financial.status =
+    typeof metadata.financial.status === 'string'
+      ? stripControlChars(metadata.financial.status).toUpperCase().slice(0, 40)
+      : '';
+
+  if (!isPlainObject(metadata.security)) {
+    metadata.security = {};
+  }
+  const rawSeverity =
+    typeof metadata.security.severity === 'string'
+      ? stripControlChars(metadata.security.severity).toLowerCase()
+      : 'info';
+  metadata.security.severity = ALLOWED_SEVERITIES.includes(rawSeverity)
+    ? rawSeverity
+    : 'info';
+  metadata.security.eventType =
+    typeof metadata.security.eventType === 'string'
+      ? stripControlChars(metadata.security.eventType).toUpperCase().slice(0, 60)
+      : '';
+  metadata.security.threatIndicator =
+    typeof metadata.security.threatIndicator === 'string'
+      ? stripControlChars(metadata.security.threatIndicator).slice(0, 160)
+      : '';
 
   if (!isPlainObject(metadata.context)) {
     metadata.context = {};
@@ -387,22 +531,62 @@ function normalizeMetadata(doc) {
     metadata.retention = {};
   }
 
+  const inferredCategory = inferDefaultRetentionCategory(doc);
   const rawCategory =
     typeof metadata.retention.category === 'string'
       ? stripControlChars(metadata.retention.category).toLowerCase()
-      : 'standard';
+      : inferredCategory;
 
   metadata.retention.category = ALLOWED_RETENTION_CATEGORIES.includes(rawCategory)
     ? rawCategory
-    : 'standard';
+    : inferredCategory;
 
+  const defaultDaysByCategory = {
+    standard: 365,
+    financial: 2555,
+    security: 730,
+    compliance: 2555,
+    critical: 1095
+  };
+
+  const fallbackDays = defaultDaysByCategory[metadata.retention.category] || 365;
   const rawArchiveDays = metadata.retention.archiveAfterDays;
+
   metadata.retention.archiveAfterDays =
     typeof rawArchiveDays === 'number' &&
     Number.isSafeInteger(rawArchiveDays) &&
     rawArchiveDays >= 1
       ? Math.min(rawArchiveDays, 3650)
-      : 365;
+      : fallbackDays;
+}
+
+function classifyNotificationChannel(doc) {
+  const action = String(doc.action || '');
+  const target = String(doc.targetModel || '');
+  const severity = doc.metadata?.security?.severity || 'info';
+
+  if (
+    /(?:LOGIN_FAILED|FAILED_LOGIN|UNAUTHORIZED|FORBIDDEN|SECURITY_ALERT|SUSPICIOUS|TOKEN_COMPROMISE|BRUTE_FORCE)/i.test(
+      action
+    ) ||
+    ['high', 'critical'].includes(severity)
+  ) {
+    return 'SECURITY_ALERT';
+  }
+
+  if (target === 'Payout' || /PAYOUT/i.test(action)) {
+    return 'PAYOUT_NOTIFICATION';
+  }
+
+  if (target === 'Payment' || target === 'Refund' || /(?:PAYMENT|REFUND)/i.test(action)) {
+    return 'PAYMENT_NOTIFICATION';
+  }
+
+  if (target === 'System' || /(?:SYSTEM_ERROR|WEBHOOK_FAILED)/i.test(action)) {
+    return 'SYSTEM_ALERT';
+  }
+
+  return null;
 }
 
 function preventAuditMutation() {
@@ -431,6 +615,74 @@ const auditChangeEntrySchema = new mongoose.Schema(
     newValue: {
       type: mongoose.Schema.Types.Mixed,
       default: null
+    }
+  },
+  { _id: false, strict: 'throw' }
+);
+
+const auditFinancialMetaSchema = new mongoose.Schema(
+  {
+    amount: {
+      type: Number,
+      default: null
+    },
+    currency: {
+      type: String,
+      trim: true,
+      uppercase: true,
+      maxlength: 10,
+      set: (value) => stripControlChars(value).toUpperCase(),
+      default: ''
+    },
+    referenceId: {
+      type: String,
+      trim: true,
+      maxlength: 120,
+      set: stripControlChars,
+      default: ''
+    },
+    provider: {
+      type: String,
+      trim: true,
+      maxlength: 60,
+      set: stripControlChars,
+      default: ''
+    },
+    status: {
+      type: String,
+      trim: true,
+      uppercase: true,
+      maxlength: 40,
+      set: (value) => stripControlChars(value).toUpperCase(),
+      default: ''
+    }
+  },
+  { _id: false, strict: 'throw' }
+);
+
+const auditSecurityMetaSchema = new mongoose.Schema(
+  {
+    severity: {
+      type: String,
+      trim: true,
+      lowercase: true,
+      enum: ALLOWED_SEVERITIES,
+      default: 'info'
+    },
+    eventType: {
+      type: String,
+      trim: true,
+      uppercase: true,
+      maxlength: 60,
+      set: (value) => stripControlChars(value).toUpperCase(),
+      default: ''
+    },
+    threatIndicator: {
+      type: String,
+      trim: true,
+      maxlength: 160,
+      set: stripControlChars,
+      default: ''
     }
   },
   { _id: false, strict: 'throw' }
@@ -570,6 +822,14 @@ const auditLogMetadataSchema = new mongoose.Schema(
       type: auditChangesSchema,
       default: () => ({})
     },
+    financial: {
+      type: auditFinancialMetaSchema,
+      default: () => ({})
+    },
+    security: {
+      type: auditSecurityMetaSchema,
+      default: () => ({})
+    },
     context: {
       type: auditRequestContextSchema,
       default: () => ({})
@@ -643,7 +903,8 @@ const auditLogSchema = new mongoose.Schema(
     targetModel: {
       type: String,
       required: true,
-      enum: ALLOWED_TARGET_MODELS
+      enum: ALLOWED_TARGET_MODELS,
+      set: normalizeTargetModel
     },
     targetId: {
       type: mongoose.Schema.Types.ObjectId,
@@ -683,7 +944,13 @@ const auditLogSchema = new mongoose.Schema(
 
 auditLogSchema.pre('validate', async function () {
   this.tenantId = normalizeTenantId(this.tenantId);
+
+  if (this.targetModel) {
+    this.targetModel = normalizeTargetModel(this.targetModel);
+  }
+
   normalizeActorFields(this);
+  validateTargetScope(this);
   normalizeCreatorScope(this);
 
   if (this.action) {
@@ -697,6 +964,20 @@ auditLogSchema.pre('validate', async function () {
   }
 
   normalizeMetadata(this);
+});
+
+auditLogSchema.post('save', function (doc) {
+  const channel = classifyNotificationChannel(doc);
+  if (!channel) {
+    return;
+  }
+
+  setImmediate(() => {
+    auditNotificationBus.emit('audit:notification', {
+      channel,
+      log: doc.toObject()
+    });
+  });
 });
 
 auditLogSchema.pre(MUTATING_QUERY_OPS, preventAuditMutation);
@@ -723,17 +1004,139 @@ auditLogSchema.pre('aggregate', function () {
 });
 
 // --------------------------------------------------
-// 6. Indexes
+// 6. Search, Filtering & History Statics
+// --------------------------------------------------
+
+auditLogSchema.statics.searchLogs = async function (filters = {}, options = {}) {
+  const query = {
+    tenantId: normalizeTenantId(filters.tenantId)
+  };
+
+  if (filters.creatorId && mongoose.Types.ObjectId.isValid(filters.creatorId)) {
+    query.creatorId = new mongoose.Types.ObjectId(filters.creatorId);
+  }
+
+  if (filters.actorId !== undefined && filters.actorId !== null && filters.actorId !== '') {
+    query.actorId = filters.actorId;
+  }
+
+  if (filters.actorRole && ALLOWED_ACTOR_ROLES.includes(filters.actorRole)) {
+    query.actorRole = filters.actorRole;
+  }
+
+  if (filters.targetModel) {
+    const normalizedTarget = normalizeTargetModel(filters.targetModel);
+    if (normalizedTarget) {
+      query.targetModel = normalizedTarget;
+    }
+  }
+
+  if (filters.targetId && mongoose.Types.ObjectId.isValid(filters.targetId)) {
+    query.targetId = new mongoose.Types.ObjectId(filters.targetId);
+  }
+
+  if (filters.action) {
+    const normalizedAction = normalizeAction(filters.action);
+    if (normalizedAction) {
+      query.action = normalizedAction;
+    }
+  }
+
+  if (filters.retentionCategory) {
+    const cat = stripControlChars(filters.retentionCategory).toLowerCase();
+    if (ALLOWED_RETENTION_CATEGORIES.includes(cat)) {
+      query['metadata.retention.category'] = cat;
+    }
+  }
+
+  if (filters.severity) {
+    const sev = stripControlChars(filters.severity).toLowerCase();
+    if (ALLOWED_SEVERITIES.includes(sev)) {
+      query['metadata.security.severity'] = sev;
+    }
+  }
+
+  if (filters.ipAddress) {
+    query.ipAddress = stripControlChars(filters.ipAddress);
+  }
+
+  if (Array.isArray(filters.tags) && filters.tags.length > 0) {
+    const cleanTags = filters.tags.map(sanitizeAuditTag).filter(Boolean);
+    if (cleanTags.length > 0) {
+      query['metadata.extra.tags'] = { $in: cleanTags };
+    }
+  }
+
+  if (filters.from || filters.to) {
+    query.createdAt = {};
+    if (filters.from) {
+      const fromDate = new Date(filters.from);
+      if (!Number.isNaN(fromDate.getTime())) {
+        query.createdAt.$gte = fromDate;
+      }
+    }
+    if (filters.to) {
+      const toDate = new Date(filters.to);
+      if (!Number.isNaN(toDate.getTime())) {
+        query.createdAt.$lte = toDate;
+      }
+    }
+    if (Object.keys(query.createdAt).length === 0) {
+      delete query.createdAt;
+    }
+  }
+
+  const page = Math.max(parseInt(options.page, 10) || 1, 1);
+  const limit = Math.min(Math.max(parseInt(options.limit, 10) || 25, 1), 200);
+  const skip = (page - 1) * limit;
+
+  const [items, total] = await Promise.all([
+    this.find(query).sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
+    this.countDocuments(query)
+  ]);
+
+  return {
+    items,
+    pagination: {
+      total,
+      page,
+      limit,
+      totalPages: Math.ceil(total / limit)
+    }
+  };
+};
+
+auditLogSchema.statics.getPayoutHistory = async function (payoutId, options = {}) {
+  if (!payoutId || !mongoose.Types.ObjectId.isValid(payoutId)) {
+    throw new Error('Valid payoutId is required to fetch payout audit history.');
+  }
+
+  const query = {
+    targetModel: 'Payout',
+    targetId: new mongoose.Types.ObjectId(payoutId)
+  };
+
+  if (options.tenantId) {
+    query.tenantId = normalizeTenantId(options.tenantId);
+  }
+
+  const limit = Math.min(Math.max(parseInt(options.limit, 10) || 100, 1), 500);
+  return this.find(query).sort({ createdAt: -1 }).limit(limit).lean();
+};
+
+// --------------------------------------------------
+// 7. Indexes
 // --------------------------------------------------
 
 auditLogSchema.index({ tenantId: 1, creatorId: 1, createdAt: -1 });
 auditLogSchema.index({ tenantId: 1, actorId: 1, createdAt: -1 });
 auditLogSchema.index({ tenantId: 1, targetModel: 1, targetId: 1, createdAt: -1 });
 auditLogSchema.index({ tenantId: 1, action: 1, createdAt: -1 });
+auditLogSchema.index({ tenantId: 1, 'metadata.retention.category': 1, createdAt: -1 });
 auditLogSchema.index({ createdAt: -1 });
 
 // --------------------------------------------------
-// 7. Model & Transactional Helper
+// 8. Model & Transactional Helper
 // --------------------------------------------------
 
 const AuditLog =
@@ -759,6 +1162,8 @@ async function recordAuditLog(payload = {}, options = {}) {
       : {
           reason: payload.reason || '',
           changes: payload.changes || {},
+          financial: payload.financial || {},
+          security: payload.security || {},
           context: payload.context || {},
           extra: {
             tags: payload.tags || [],
@@ -775,6 +1180,10 @@ async function recordAuditLog(payload = {}, options = {}) {
 
 module.exports = {
   AuditLog,
+  ALLOWED_TARGET_MODELS,
+  ALLOWED_RETENTION_CATEGORIES,
+  ALLOWED_SEVERITIES,
+  auditNotificationBus,
   sanitizeDetails,
   recordAuditLog
 };
