@@ -32,6 +32,81 @@ const TERMINAL_PAYOUT_STATUSES = Object.freeze([
   'CANCELLED'
 ]);
 
+// پلینز اور پے آؤٹ فیچرز
+const SUBSCRIPTION_PLANS = Object.freeze(['FREE', 'STARTER', 'PRO']);
+
+const PAYOUT_FEATURES = Object.freeze([
+  'BASIC_PAYOUT',
+  'INSTANT_DISBURSEMENT',
+  'PRIORITY_QUEUE',
+  'CUSTOM_MINIMUM_THRESHOLD',
+  'AUTO_PAYOUT_SCHEDULING',
+  'BULK_OR_SPLIT_PAYOUTS',
+  'DETAILED_RECONCILIATION_EXPORT'
+]);
+
+const PLAN_PAYOUT_PERMISSIONS = Object.freeze({
+  FREE: Object.freeze({
+    plan: 'FREE',
+    canRequestPayout: true,
+    allowedMethods: Object.freeze(['BANK_TRANSFER', 'JAZZCASH', 'EASYPAISA']),
+    minPayoutMinor: 50000, // 500 PKR
+    maxSinglePayoutMinor: 5000000, // 50,000 PKR
+    allowCustomMinimumThreshold: false,
+    allowInstantDisbursement: false,
+    allowPriorityQueue: false,
+    allowAutoScheduling: false,
+    allowBulkOrSplit: false,
+    allowDetailedReconciliation: false,
+    gracePeriodDaysAfterExpiry: 0,
+    features: Object.freeze(['BASIC_PAYOUT'])
+  }),
+  STARTER: Object.freeze({
+    plan: 'STARTER',
+    canRequestPayout: true,
+    allowedMethods: Object.freeze(['BANK_TRANSFER', 'JAZZCASH', 'EASYPAISA']),
+    minPayoutMinor: 25000, // 250 PKR
+    maxSinglePayoutMinor: 25000000, // 250,000 PKR
+    allowCustomMinimumThreshold: true,
+    allowInstantDisbursement: false,
+    allowPriorityQueue: true,
+    allowAutoScheduling: true,
+    allowBulkOrSplit: false,
+    allowDetailedReconciliation: true,
+    gracePeriodDaysAfterExpiry: 3,
+    features: Object.freeze([
+      'BASIC_PAYOUT',
+      'PRIORITY_QUEUE',
+      'CUSTOM_MINIMUM_THRESHOLD',
+      'AUTO_PAYOUT_SCHEDULING',
+      'DETAILED_RECONCILIATION_EXPORT'
+    ])
+  }),
+  PRO: Object.freeze({
+    plan: 'PRO',
+    canRequestPayout: true,
+    allowedMethods: Object.freeze(['BANK_TRANSFER', 'JAZZCASH', 'EASYPAISA']),
+    minPayoutMinor: 10000, // 100 PKR
+    maxSinglePayoutMinor: 50000000000, // 500,000,000 PKR
+    allowCustomMinimumThreshold: true,
+    allowInstantDisbursement: true,
+    allowPriorityQueue: true,
+    allowAutoScheduling: true,
+    allowBulkOrSplit: true,
+    allowDetailedReconciliation: true,
+    gracePeriodDaysAfterExpiry: 7,
+    features: Object.freeze([
+      'BASIC_PAYOUT',
+      'INSTANT_DISBURSEMENT',
+      'PRIORITY_QUEUE',
+      'CUSTOM_MINIMUM_THRESHOLD',
+      'AUTO_PAYOUT_SCHEDULING',
+      'BULK_OR_SPLIT_PAYOUTS',
+      'DETAILED_RECONCILIATION_EXPORT'
+    ])
+  })
+});
+
 // واحد معیاری مالیاتی یونٹ: صرف Minor Units (پیسے)
 // مثال: 500 PKR = 50,000 Minor Units
 const DEFAULT_MIN_PAYOUT_MINOR = 50000;
@@ -47,7 +122,8 @@ const NOTIFICATION_EVENT_TYPES = Object.freeze([
   'PAYOUT_FAILED',
   'PAYOUT_REFERENCE_UPDATED',
   'PAYOUT_BALANCE_RELEASED',
-  'PAYOUT_BALANCE_RESTORED'
+  'PAYOUT_BALANCE_RESTORED',
+  'PAYOUT_PLAN_RESTRICTION_APPLIED'
 ]);
 
 const methodSnapshotSchema = new Schema(
@@ -170,6 +246,49 @@ const payoutNotificationLogSchema = new Schema(
   }
 );
 
+const planContextSchema = new Schema(
+  {
+    subscriptionPlan: {
+      type: String,
+      enum: {
+        values: SUBSCRIPTION_PLANS,
+        message: 'Unsupported subscription plan: {VALUE}.'
+      },
+      default: 'FREE',
+      required: true,
+      immutable: true
+    },
+    effectivePlan: {
+      type: String,
+      enum: SUBSCRIPTION_PLANS,
+      default: 'FREE',
+      required: true
+    },
+    subscriptionExpiresAt: {
+      type: Date,
+      default: null
+    },
+    subscriptionExpired: {
+      type: Boolean,
+      default: false
+    },
+    requestedFeatures: {
+      type: [String],
+      enum: PAYOUT_FEATURES,
+      default: []
+    },
+    restrictionReason: {
+      type: String,
+      default: '',
+      trim: true,
+      maxlength: [300, 'Restriction reason cannot exceed 300 characters.']
+    }
+  },
+  {
+    _id: false
+  }
+);
+
 const payoutSchema = new Schema(
   {
     // Tenant Isolation & Ownership
@@ -185,6 +304,19 @@ const payoutSchema = new Schema(
       ref: 'Creator',
       required: [true, 'Creator ID is required.'],
       immutable: true
+    },
+
+    // پلان اور سبسکرپشن اسنیپ شاٹ (درخواست کے وقت کی حالت)
+    planContext: {
+      type: planContextSchema,
+      default: () => ({
+        subscriptionPlan: 'FREE',
+        effectivePlan: 'FREE',
+        subscriptionExpiresAt: null,
+        subscriptionExpired: false,
+        requestedFeatures: [],
+        restrictionReason: ''
+      })
     },
 
     // واحد اور معیاری مالیاتی یونٹ: صرف Minor Units (پیسے)
@@ -449,6 +581,134 @@ payoutSchema.index(
   { name: 'idx_tenant_creator_status' }
 );
 
+// -------------------- Plan, Expiry & Restriction Helpers --------------------
+
+function normalizePlan(plan) {
+  const normalized = String(plan || 'FREE').trim().toUpperCase();
+  return SUBSCRIPTION_PLANS.includes(normalized) ? normalized : 'FREE';
+}
+
+function getPlanPermissions(plan) {
+  const normalized = normalizePlan(plan);
+  return PLAN_PAYOUT_PERMISSIONS[normalized];
+}
+
+function evaluateSubscriptionExpiry({
+  plan,
+  subscriptionExpiresAt = null,
+  referenceDate = new Date()
+}) {
+  const normalizedPlan = normalizePlan(plan);
+  const basePermissions = PLAN_PAYOUT_PERMISSIONS[normalizedPlan];
+
+  if (normalizedPlan === 'FREE' || !subscriptionExpiresAt) {
+    return {
+      isExpired: false,
+      withinGracePeriod: false,
+      effectivePlan: normalizedPlan,
+      expiresAt: subscriptionExpiresAt ? new Date(subscriptionExpiresAt) : null
+    };
+  }
+
+  const expiryTime = new Date(subscriptionExpiresAt).getTime();
+  const nowTime = new Date(referenceDate).getTime();
+
+  if (Number.isNaN(expiryTime) || nowTime <= expiryTime) {
+    return {
+      isExpired: false,
+      withinGracePeriod: false,
+      effectivePlan: normalizedPlan,
+      expiresAt: new Date(subscriptionExpiresAt)
+    };
+  }
+
+  const graceMs = (basePermissions.gracePeriodDaysAfterExpiry || 0) * 24 * 60 * 60 * 1000;
+  const withinGracePeriod = nowTime <= expiryTime + graceMs;
+
+  // بنیادی پے آؤٹ کی سہولت برقرار رکھتے ہوئے ایکسپائرڈ پیڈ پلان کو FREE ایڈوانسڈ پرمیشنز تک محدود کیا جاتا ہے
+  return {
+    isExpired: true,
+    withinGracePeriod,
+    effectivePlan: withinGracePeriod ? normalizedPlan : 'FREE',
+    expiresAt: new Date(subscriptionExpiresAt)
+  };
+}
+
+function validatePlanAndRestrictions(doc) {
+  const ctx = doc.planContext || {};
+  const configuredPlan = normalizePlan(ctx.subscriptionPlan);
+  const expiryState = evaluateSubscriptionExpiry({
+    plan: configuredPlan,
+    subscriptionExpiresAt: ctx.subscriptionExpiresAt,
+    referenceDate: doc.createdAt || new Date()
+  });
+
+  const effectivePlan = normalizePlan(ctx.effectivePlan || expiryState.effectivePlan);
+  const effectivePerms = getPlanPermissions(effectivePlan);
+  const configuredPerms = getPlanPermissions(configuredPlan);
+
+  if (!effectivePerms || !effectivePerms.canRequestPayout) {
+    return 'Payout requests are not permitted for the current plan.';
+  }
+
+  // اگر سبسکرپشن کی مدت ختم ہو چکی ہو تو ایڈوانسڈ پلان فیچرز استعمال نہیں ہو سکتے
+  if (expiryState.isExpired && !expiryState.withinGracePeriod) {
+    if (effectivePlan !== 'FREE') {
+      return 'Expired subscription cannot retain paid plan payout privileges.';
+    }
+    if (
+      typeof doc.minimumPayoutMinor === 'number' &&
+      doc.minimumPayoutMinor !== PLAN_PAYOUT_PERMISSIONS.FREE.minPayoutMinor
+    ) {
+      return `Subscription expired: custom minimum payout threshold is restricted; minimum required is ${PLAN_PAYOUT_PERMISSIONS.FREE.minPayoutMinor} minor units.`;
+    }
+  }
+
+  // Method Check against plan allowedMethods
+  const methodType = doc.methodSnapshot && doc.methodSnapshot.methodType;
+  if (methodType && !effectivePerms.allowedMethods.includes(methodType)) {
+    return `Payout method ${methodType} is not allowed on ${effectivePlan} plan.`;
+  }
+
+  // Maximum payout per request based on effective plan
+  if (
+    typeof doc.amountMinor === 'number' &&
+    doc.amountMinor > effectivePerms.maxSinglePayoutMinor
+  ) {
+    return `Payout amount (${doc.amountMinor}) exceeds maximum single payout limit (${effectivePerms.maxSinglePayoutMinor}) for ${effectivePlan} plan.`;
+  }
+
+  // Custom minimum threshold restriction
+  if (
+    typeof doc.minimumPayoutMinor === 'number' &&
+    doc.minimumPayoutMinor !== effectivePerms.minPayoutMinor &&
+    !effectivePerms.allowCustomMinimumThreshold
+  ) {
+    return `Custom minimum payout threshold is not allowed on ${effectivePlan} plan.`;
+  }
+
+  // Requested Advanced Features Check
+  const requestedFeatures = Array.isArray(ctx.requestedFeatures) ? ctx.requestedFeatures : [];
+  for (const feature of requestedFeatures) {
+    if (!PAYOUT_FEATURES.includes(feature)) {
+      return `Unknown payout feature requested: ${feature}.`;
+    }
+
+    if (expiryState.isExpired && !expiryState.withinGracePeriod && feature !== 'BASIC_PAYOUT') {
+      return `Feature ${feature} is restricted because the subscription has expired.`;
+    }
+
+    if (!effectivePerms.features.includes(feature)) {
+      const allowedOnHigherPlan = configuredPerms.features.includes(feature);
+      return allowedOnHigherPlan
+        ? `Feature ${feature} is unavailable because ${configuredPlan} subscription is expired.`
+        : `Feature ${feature} requires a higher subscription plan than ${effectivePlan}.`;
+    }
+  }
+
+  return null;
+}
+
 // -------------------- Method & Account Snapshot Validation --------------------
 
 function validateMethodSnapshot(snapshot) {
@@ -521,6 +781,45 @@ payoutSchema.pre('validate', function () {
 
   if (!this.creatorId) {
     this.invalidate('creatorId', 'Creator ID is required.');
+  }
+
+  // نئی دستاویز پر اگر minimumPayoutMinor صراحتاً سیٹ نہیں ہوا تو پلان کے مطابق طے کریں
+  if (this.isNew) {
+    const configuredPlan = normalizePlan(this.planContext && this.planContext.subscriptionPlan);
+    const expiryState = evaluateSubscriptionExpiry({
+      plan: configuredPlan,
+      subscriptionExpiresAt: this.planContext && this.planContext.subscriptionExpiresAt,
+      referenceDate: new Date()
+    });
+    const effectivePlan = expiryState.effectivePlan;
+    const planPerms = getPlanPermissions(effectivePlan);
+
+    if (!this.planContext) {
+      this.planContext = {};
+    }
+    this.planContext.subscriptionPlan = configuredPlan;
+    this.planContext.effectivePlan = effectivePlan;
+    this.planContext.subscriptionExpired = expiryState.isExpired;
+
+    if (
+      (this.minimumPayoutMinor === undefined ||
+        this.minimumPayoutMinor === null ||
+        this.minimumPayoutMinor === DEFAULT_MIN_PAYOUT_MINOR) &&
+      !planPerms.allowCustomMinimumThreshold
+    ) {
+      this.minimumPayoutMinor = planPerms.minPayoutMinor;
+    } else if (
+      this.isModified('minimumPayoutMinor') &&
+      !planPerms.allowCustomMinimumThreshold
+    ) {
+      this.minimumPayoutMinor = planPerms.minPayoutMinor;
+    }
+  }
+
+  // پلان، سبسکرپشن ایکسپائری اور پے آؤٹ ریسٹرکشن ویلیڈیشن
+  const planErr = validatePlanAndRestrictions(this);
+  if (planErr) {
+    this.invalidate('planContext', planErr);
   }
 
   // نئی درخواست پر اگر balanceLocked فعال ہے تو lockedAmountMinor کو amountMinor کے برابر کریں
@@ -597,6 +896,23 @@ payoutSchema.pre('validate', function () {
           message: 'Payout is awaiting review.'
         }
       ];
+
+      if (
+        this.planContext &&
+        (this.planContext.subscriptionExpired ||
+          (this.planContext.restrictionReason &&
+            String(this.planContext.restrictionReason).trim().length > 0))
+      ) {
+        this.notifications.push({
+          event: 'PAYOUT_PLAN_RESTRICTION_APPLIED',
+          statusSnapshot: this.status || 'PENDING',
+          dispatched: false,
+          channel: 'SYSTEM',
+          message:
+            this.planContext.restrictionReason ||
+            'Payout applied under plan or subscription expiry rules.'
+        });
+      }
     }
   }
 });
@@ -760,7 +1076,66 @@ payoutSchema.methods.recordReconciliation = function ({
   };
 };
 
-// -------------------- Static Helpers (Tenant Isolated) --------------------
+payoutSchema.methods.hasFeatureAccess = function (featureName) {
+  if (!PAYOUT_FEATURES.includes(featureName)) {
+    return false;
+  }
+  const effectivePlan = normalizePlan(this.planContext && this.planContext.effectivePlan);
+  const perms = getPlanPermissions(effectivePlan);
+  return Boolean(perms && perms.features.includes(featureName));
+};
+
+// -------------------- Static Helpers (Tenant Isolated & Plan Aware) --------------------
+
+payoutSchema.statics.getPlanPermissions = function (plan) {
+  return getPlanPermissions(plan);
+};
+
+payoutSchema.statics.validatePayoutRequestEligibility = function ({
+  plan = 'FREE',
+  subscriptionExpiresAt = null,
+  amountMinor,
+  minimumPayoutMinor = null,
+  methodType,
+  requestedFeatures = [],
+  referenceDate = new Date()
+}) {
+  const configuredPlan = normalizePlan(plan);
+  const expiryState = evaluateSubscriptionExpiry({
+    plan: configuredPlan,
+    subscriptionExpiresAt,
+    referenceDate
+  });
+  const effectivePerms = getPlanPermissions(expiryState.effectivePlan);
+
+  const checkDoc = {
+    amountMinor,
+    minimumPayoutMinor:
+      typeof minimumPayoutMinor === 'number'
+        ? minimumPayoutMinor
+        : effectivePerms.minPayoutMinor,
+    methodSnapshot: methodType ? { methodType } : null,
+    createdAt: referenceDate,
+    planContext: {
+      subscriptionPlan: configuredPlan,
+      effectivePlan: expiryState.effectivePlan,
+      subscriptionExpiresAt,
+      subscriptionExpired: expiryState.isExpired,
+      requestedFeatures
+    }
+  };
+
+  const restrictionError = validatePlanAndRestrictions(checkDoc);
+  return {
+    allowed: !restrictionError,
+    reason: restrictionError || null,
+    configuredPlan,
+    effectivePlan: expiryState.effectivePlan,
+    subscriptionExpired: expiryState.isExpired,
+    withinGracePeriod: expiryState.withinGracePeriod,
+    permissions: effectivePerms
+  };
+};
 
 payoutSchema.statics.getCreatorPayoutHistory = function ({
   tenantId,
@@ -803,6 +1178,9 @@ payoutSchema.statics.CONSTANTS = Object.freeze({
   PAYOUT_METHODS,
   ACTIVE_PAYOUT_STATUSES,
   TERMINAL_PAYOUT_STATUSES,
+  SUBSCRIPTION_PLANS,
+  PAYOUT_FEATURES,
+  PLAN_PAYOUT_PERMISSIONS,
   DEFAULT_MIN_PAYOUT_MINOR,
   MAX_PAYOUT_MINOR,
   NOTIFICATION_EVENT_TYPES
