@@ -37,6 +37,18 @@ const ALLOWED_RETENTION_CATEGORIES = [
 
 const ALLOWED_SEVERITIES = ['info', 'low', 'medium', 'high', 'critical'];
 
+const SUBSCRIPTION_AUDIT_ACTIONS = Object.freeze({
+  SUBSCRIPTION_ACTIVATED: 'SUBSCRIPTION_ACTIVATED',
+  SUBSCRIPTION_EXPIRED: 'SUBSCRIPTION_EXPIRED',
+  SUBSCRIPTION_RENEWED: 'SUBSCRIPTION_RENEWED',
+  SUBSCRIPTION_UPGRADED: 'SUBSCRIPTION_UPGRADED',
+  SUBSCRIPTION_DOWNGRADED: 'SUBSCRIPTION_DOWNGRADED',
+  SUBSCRIPTION_PAYMENT: 'SUBSCRIPTION_PAYMENT',
+  PLAN_FEATURE_ACCESS_DENIED: 'PLAN_FEATURE_ACCESS_DENIED',
+  ADMIN_PLAN_CHANGE: 'ADMIN_PLAN_CHANGE',
+  SUBSCRIPTION_REFUND: 'SUBSCRIPTION_REFUND'
+});
+
 const ACTION_PATTERN = /^(?:[A-Z0-9]{2}|[A-Z0-9][A-Z0-9_.-]{0,98}[A-Z0-9])$/;
 
 const MAX_TAG_LENGTH = 50;
@@ -367,7 +379,7 @@ function inferDefaultRetentionCategory(doc) {
   }
 
   if (
-    /(?:LOGIN_FAILED|UNAUTHORIZED|FORBIDDEN|SECURITY|SUSPICIOUS|TOKEN|PERMISSION|ROLE|PASSWORD|ACCOUNT_STATUS|LOCKED|BANNED)/i.test(
+    /(?:LOGIN_FAILED|UNAUTHORIZED|FORBIDDEN|SECURITY|SUSPICIOUS|TOKEN|PERMISSION|ROLE|PASSWORD|ACCOUNT_STATUS|LOCKED|BANNED|FEATURE_ACCESS_DENIED)/i.test(
       action
     )
   ) {
@@ -566,7 +578,7 @@ function classifyNotificationChannel(doc) {
   const severity = doc.metadata?.security?.severity || 'info';
 
   if (
-    /(?:LOGIN_FAILED|FAILED_LOGIN|UNAUTHORIZED|FORBIDDEN|SECURITY_ALERT|SUSPICIOUS|TOKEN_COMPROMISE|BRUTE_FORCE)/i.test(
+    /(?:LOGIN_FAILED|FAILED_LOGIN|UNAUTHORIZED|FORBIDDEN|SECURITY_ALERT|SUSPICIOUS|TOKEN_COMPROMISE|BRUTE_FORCE|FEATURE_ACCESS_DENIED)/i.test(
       action
     ) ||
     ['high', 'critical'].includes(severity)
@@ -578,7 +590,13 @@ function classifyNotificationChannel(doc) {
     return 'PAYOUT_NOTIFICATION';
   }
 
-  if (target === 'Payment' || target === 'Refund' || /(?:PAYMENT|REFUND)/i.test(action)) {
+  if (
+    target === 'Payment' ||
+    target === 'Refund' ||
+    /(?:PAYMENT|REFUND|SUBSCRIPTION_ACTIVATED|SUBSCRIPTION_EXPIRED|SUBSCRIPTION_RENEWED|SUBSCRIPTION_UPGRADED|SUBSCRIPTION_DOWNGRADED|ADMIN_PLAN_CHANGE)/i.test(
+      action
+    )
+  ) {
     return 'PAYMENT_NOTIFICATION';
   }
 
@@ -1124,6 +1142,24 @@ auditLogSchema.statics.getPayoutHistory = async function (payoutId, options = {}
   return this.find(query).sort({ createdAt: -1 }).limit(limit).lean();
 };
 
+auditLogSchema.statics.getSubscriptionHistory = async function (subscriptionId, options = {}) {
+  if (!subscriptionId || !mongoose.Types.ObjectId.isValid(subscriptionId)) {
+    throw new Error('Valid subscriptionId is required to fetch subscription audit history.');
+  }
+
+  const query = {
+    targetModel: 'Subscription',
+    targetId: new mongoose.Types.ObjectId(subscriptionId)
+  };
+
+  if (options.tenantId) {
+    query.tenantId = normalizeTenantId(options.tenantId);
+  }
+
+  const limit = Math.min(Math.max(parseInt(options.limit, 10) || 100, 1), 500);
+  return this.find(query).sort({ createdAt: -1 }).limit(limit).lean();
+};
+
 // --------------------------------------------------
 // 7. Indexes
 // --------------------------------------------------
@@ -1136,7 +1172,7 @@ auditLogSchema.index({ tenantId: 1, 'metadata.retention.category': 1, createdAt:
 auditLogSchema.index({ createdAt: -1 });
 
 // --------------------------------------------------
-// 8. Model & Transactional Helper
+// 8. Model, Transactional & Subscription Audit Helpers
 // --------------------------------------------------
 
 const AuditLog =
@@ -1178,12 +1214,219 @@ async function recordAuditLog(payload = {}, options = {}) {
   return created[0];
 }
 
+function buildSubscriptionAuditPayload(action, data = {}, defaults = {}) {
+  const planCode =
+    typeof data.planCode === 'string'
+      ? stripControlChars(data.planCode).toUpperCase()
+      : '';
+  const previousPlanCode =
+    typeof data.previousPlanCode === 'string'
+      ? stripControlChars(data.previousPlanCode).toUpperCase()
+      : '';
+  const featureKey =
+    typeof data.featureKey === 'string'
+      ? stripControlChars(data.featureKey)
+      : '';
+
+  const tags = [
+    'subscription',
+    ...(planCode ? [`plan:${planCode.toLowerCase()}`] : []),
+    ...(previousPlanCode ? [`from-plan:${previousPlanCode.toLowerCase()}`] : []),
+    ...(featureKey ? [`feature:${featureKey.toLowerCase()}`] : []),
+    ...(Array.isArray(data.tags) ? data.tags : [])
+  ];
+
+  const fields = Array.isArray(data.fields) ? [...data.fields] : [];
+  if (previousPlanCode || planCode) {
+    fields.push({
+      field: 'plan',
+      oldValue: previousPlanCode || null,
+      newValue: planCode || null
+    });
+  }
+  if (data.previousStatus !== undefined || data.status !== undefined) {
+    fields.push({
+      field: 'status',
+      oldValue: data.previousStatus ?? null,
+      newValue: data.status ?? null
+    });
+  }
+  if (data.periodEnd !== undefined) {
+    fields.push({
+      field: 'currentPeriodEnd',
+      oldValue: data.previousPeriodEnd ?? null,
+      newValue: data.periodEnd ?? null
+    });
+  }
+
+  return {
+    tenantId: data.tenantId,
+    creatorId: data.creatorId || null,
+    actorId: data.actorId !== undefined ? data.actorId : defaults.actorId || 'SYSTEM',
+    actorRole: data.actorRole || defaults.actorRole || 'System',
+    action,
+    targetModel: 'Subscription',
+    targetId: data.subscriptionId || data.targetId || null,
+    ipAddress: data.ipAddress || '',
+    userAgent: data.userAgent || '',
+    metadata: {
+      reason: data.reason || defaults.reason || '',
+      changes: {
+        before: data.before ?? null,
+        after: data.after ?? null,
+        fields
+      },
+      financial: {
+        amount: typeof data.amount === 'number' ? data.amount : null,
+        currency: data.currency || '',
+        referenceId: data.referenceId || '',
+        provider: data.provider || '',
+        status: data.paymentStatus || data.status || ''
+      },
+      security: {
+        severity: data.severity || defaults.severity || 'info',
+        eventType: data.eventType || action,
+        threatIndicator: data.threatIndicator || ''
+      },
+      context: data.context || {},
+      extra: {
+        tags,
+        details: {
+          subscriptionId: data.subscriptionId ? String(data.subscriptionId) : null,
+          planCode: planCode || null,
+          previousPlanCode: previousPlanCode || null,
+          featureKey: featureKey || null,
+          billingCycle: data.billingCycle || null,
+          ...(isPlainObject(data.details) ? data.details : {})
+        }
+      },
+      retention: {
+        category: data.retentionCategory || defaults.retentionCategory || 'standard',
+        ...(data.archiveAfterDays ? { archiveAfterDays: data.archiveAfterDays } : {})
+      }
+    }
+  };
+}
+
+// 1. Subscription Activated Audit
+async function recordSubscriptionActivatedAudit(data = {}, options = {}) {
+  const payload = buildSubscriptionAuditPayload(
+    SUBSCRIPTION_AUDIT_ACTIONS.SUBSCRIPTION_ACTIVATED,
+    { ...data, status: data.status || 'ACTIVE' },
+    { actorRole: 'Creator', retentionCategory: 'financial' }
+  );
+  return recordAuditLog(payload, options);
+}
+
+// 2. Subscription Expired Audit
+async function recordSubscriptionExpiredAudit(data = {}, options = {}) {
+  const payload = buildSubscriptionAuditPayload(
+    SUBSCRIPTION_AUDIT_ACTIONS.SUBSCRIPTION_EXPIRED,
+    { ...data, status: data.status || 'EXPIRED' },
+    { actorId: 'SYSTEM', actorRole: 'System', retentionCategory: 'standard' }
+  );
+  return recordAuditLog(payload, options);
+}
+
+// 3. Subscription Renewed Audit
+async function recordSubscriptionRenewedAudit(data = {}, options = {}) {
+  const payload = buildSubscriptionAuditPayload(
+    SUBSCRIPTION_AUDIT_ACTIONS.SUBSCRIPTION_RENEWED,
+    { ...data, status: data.status || 'ACTIVE' },
+    { actorId: 'SYSTEM', actorRole: 'System', retentionCategory: 'financial' }
+  );
+  return recordAuditLog(payload, options);
+}
+
+// 4. Subscription Upgraded Audit
+async function recordSubscriptionUpgradedAudit(data = {}, options = {}) {
+  const payload = buildSubscriptionAuditPayload(
+    SUBSCRIPTION_AUDIT_ACTIONS.SUBSCRIPTION_UPGRADED,
+    { ...data, status: data.status || 'ACTIVE' },
+    { actorRole: 'Creator', retentionCategory: 'financial' }
+  );
+  return recordAuditLog(payload, options);
+}
+
+// 5. Subscription Downgraded Audit
+async function recordSubscriptionDowngradedAudit(data = {}, options = {}) {
+  const payload = buildSubscriptionAuditPayload(
+    SUBSCRIPTION_AUDIT_ACTIONS.SUBSCRIPTION_DOWNGRADED,
+    { ...data, status: data.status || 'ACTIVE' },
+    { actorRole: 'Creator', retentionCategory: 'financial' }
+  );
+  return recordAuditLog(payload, options);
+}
+
+// 6. Subscription Payment Audit
+async function recordSubscriptionPaymentAudit(data = {}, options = {}) {
+  const payload = buildSubscriptionAuditPayload(
+    SUBSCRIPTION_AUDIT_ACTIONS.SUBSCRIPTION_PAYMENT,
+    { ...data, paymentStatus: data.paymentStatus || data.status || 'PAID' },
+    { actorRole: 'System', retentionCategory: 'financial' }
+  );
+  return recordAuditLog(payload, options);
+}
+
+// 7. Plan Feature Access Denied Audit
+async function recordPlanFeatureAccessDeniedAudit(data = {}, options = {}) {
+  const payload = buildSubscriptionAuditPayload(
+    SUBSCRIPTION_AUDIT_ACTIONS.PLAN_FEATURE_ACCESS_DENIED,
+    data,
+    {
+      actorRole: 'Creator',
+      severity: 'medium',
+      retentionCategory: 'security',
+      reason: data.reason || 'Plan feature access denied due to subscription tier limits.'
+    }
+  );
+  return recordAuditLog(payload, options);
+}
+
+// 8. Admin Plan Change Audit
+async function recordAdminPlanChangeAudit(data = {}, options = {}) {
+  const payload = buildSubscriptionAuditPayload(
+    SUBSCRIPTION_AUDIT_ACTIONS.ADMIN_PLAN_CHANGE,
+    data,
+    {
+      actorRole: data.actorRole || 'Admin',
+      severity: 'high',
+      retentionCategory: 'compliance',
+      reason: data.reason || 'Subscription plan modified by administrator.'
+    }
+  );
+  return recordAuditLog(payload, options);
+}
+
+// 9. Subscription Refund Audit
+async function recordSubscriptionRefundAudit(data = {}, options = {}) {
+  const payload = buildSubscriptionAuditPayload(
+    SUBSCRIPTION_AUDIT_ACTIONS.SUBSCRIPTION_REFUND,
+    { ...data, paymentStatus: data.paymentStatus || data.status || 'REFUNDED' },
+    {
+      actorRole: data.actorRole || 'Admin',
+      retentionCategory: 'financial'
+    }
+  );
+  return recordAuditLog(payload, options);
+}
+
 module.exports = {
   AuditLog,
   ALLOWED_TARGET_MODELS,
   ALLOWED_RETENTION_CATEGORIES,
   ALLOWED_SEVERITIES,
+  SUBSCRIPTION_AUDIT_ACTIONS,
   auditNotificationBus,
   sanitizeDetails,
-  recordAuditLog
+  recordAuditLog,
+  recordSubscriptionActivatedAudit,
+  recordSubscriptionExpiredAudit,
+  recordSubscriptionRenewedAudit,
+  recordSubscriptionUpgradedAudit,
+  recordSubscriptionDowngradedAudit,
+  recordSubscriptionPaymentAudit,
+  recordPlanFeatureAccessDeniedAudit,
+  recordAdminPlanChangeAudit,
+  recordSubscriptionRefundAudit
 };
