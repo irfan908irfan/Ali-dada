@@ -13,6 +13,10 @@ const bcryptHashPattern = /^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$/;
 const slugPattern = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const ibanPattern = /^PK\d{2}[A-Z0-9]{4,30}$/;
 
+const SUBSCRIPTION_PLAN_CODES = ['FREE', 'STARTER', 'PRO', 'ENTERPRISE'];
+const SUBSCRIPTION_STATUSES = ['ACTIVE', 'PENDING', 'EXPIRED', 'SUSPENDED', 'CANCELLED'];
+const SUBSCRIPTION_PAYMENT_METHODS = ['FREE', 'STRIPE', 'JAZZCASH', 'EASYPAISA', 'BANK_TRANSFER', 'COD', 'MANUAL'];
+
 // Subscription plan policies (prices in minor units / paisa for PKR)
 const SUBSCRIPTION_PLANS = {
   FREE: {
@@ -58,10 +62,12 @@ const NOTIFICATION_TYPES = [
   'CUSTOMER_SECURITY_ALERT',
   'PASSWORD_RESET',
   'LOGIN_SECURITY_ALERT',
+  'SUBSCRIPTION_PENDING',
   'SUBSCRIPTION_ACTIVATED',
   'SUBSCRIPTION_EXPIRING',
   'SUBSCRIPTION_EXPIRED',
   'SUBSCRIPTION_RENEWED',
+  'SUBSCRIPTION_CHANGED',
   'PAYOUT_METHOD_CHANGED',
   'PROFILE_CHANGED'
 ];
@@ -433,6 +439,130 @@ function getPlanConfig(planCode) {
   return plan;
 }
 
+function normalizePaymentMethod(method, fallback = 'MANUAL') {
+  const cleaned = stripControlCharacters(method || '').toUpperCase();
+  if (SUBSCRIPTION_PAYMENT_METHODS.includes(cleaned)) {
+    return cleaned;
+  }
+  return fallback;
+}
+
+function buildPlanPermissionsSnapshot(planConfig, overrides = {}) {
+  const base = planConfig || SUBSCRIPTION_PLANS.FREE;
+  const maxProducts =
+    overrides.maxProducts === null || isSafeInteger(overrides.maxProducts)
+      ? overrides.maxProducts
+      : base.maxProducts;
+
+  return {
+    maxProducts,
+    allowCustomDomain:
+      typeof overrides.allowCustomDomain === 'boolean'
+        ? overrides.allowCustomDomain
+        : Boolean(base.allowCustomDomain),
+    allowPriorityPayout:
+      typeof overrides.allowPriorityPayout === 'boolean'
+        ? overrides.allowPriorityPayout
+        : Boolean(base.allowPriorityPayout)
+  };
+}
+
+function computeExpiryDate(startDate, durationDays) {
+  if (!durationDays || !isSafeInteger(durationDays) || durationDays <= 0) {
+    return null;
+  }
+  const base = startDate ? new Date(startDate) : new Date();
+  return new Date(base.getTime() + durationDays * 24 * 60 * 60 * 1000);
+}
+
+function computeRemainingDays(expiresAt, now = new Date()) {
+  if (!expiresAt) return null;
+  const exp = new Date(expiresAt);
+  if (Number.isNaN(exp.getTime())) return null;
+  const diffMs = exp.getTime() - now.getTime();
+  if (diffMs <= 0) return 0;
+  return Math.ceil(diffMs / (24 * 60 * 60 * 1000));
+}
+
+function normalizeBillingHistory(entries) {
+  if (!Array.isArray(entries)) return [];
+  return entries
+    .filter((item) => item && typeof item === 'object')
+    .map((item) => ({
+      planCode: SUBSCRIPTION_PLAN_CODES.includes(
+        stripControlCharacters(item.planCode || '').toUpperCase()
+      )
+        ? stripControlCharacters(item.planCode).toUpperCase()
+        : 'FREE',
+      amountMinor: isSafeInteger(item.amountMinor) ? Math.max(0, item.amountMinor) : 0,
+      currency: stripControlCharacters(item.currency || 'PKR').toUpperCase() || 'PKR',
+      paymentMethod: normalizePaymentMethod(item.paymentMethod, 'MANUAL'),
+      paymentReference: stripControlCharacters(item.paymentReference || ''),
+      status: ['PAID', 'PENDING', 'FAILED', 'REFUNDED'].includes(
+        stripControlCharacters(item.status || '').toUpperCase()
+      )
+        ? stripControlCharacters(item.status).toUpperCase()
+        : 'PAID',
+      paidAt: item.paidAt ? new Date(item.paidAt) : new Date(),
+      recordedBy: item.recordedBy || null,
+      note: stripControlCharacters(item.note || '').slice(0, 240)
+    }));
+}
+
+function normalizeRenewalHistory(entries) {
+  if (!Array.isArray(entries)) return [];
+  return entries
+    .filter((item) => item && typeof item === 'object')
+    .map((item) => ({
+      planCode: SUBSCRIPTION_PLAN_CODES.includes(
+        stripControlCharacters(item.planCode || '').toUpperCase()
+      )
+        ? stripControlCharacters(item.planCode).toUpperCase()
+        : 'FREE',
+      durationDays:
+        item.durationDays === null || isSafeInteger(item.durationDays)
+          ? item.durationDays
+          : 30,
+      previousExpiresAt: item.previousExpiresAt ? new Date(item.previousExpiresAt) : null,
+      newExpiresAt: item.newExpiresAt ? new Date(item.newExpiresAt) : null,
+      paymentMethod: normalizePaymentMethod(item.paymentMethod, 'MANUAL'),
+      paymentReference: stripControlCharacters(item.paymentReference || ''),
+      amountMinor: isSafeInteger(item.amountMinor) ? Math.max(0, item.amountMinor) : 0,
+      isAutoRenew: Boolean(item.isAutoRenew),
+      renewedAt: item.renewedAt ? new Date(item.renewedAt) : new Date(),
+      renewedBy: item.renewedBy || null,
+      note: stripControlCharacters(item.note || '').slice(0, 240)
+    }));
+}
+
+function normalizePlanChangeHistory(entries) {
+  if (!Array.isArray(entries)) return [];
+  return entries
+    .filter((item) => item && typeof item === 'object')
+    .map((item) => ({
+      fromPlanCode: SUBSCRIPTION_PLAN_CODES.includes(
+        stripControlCharacters(item.fromPlanCode || '').toUpperCase()
+      )
+        ? stripControlCharacters(item.fromPlanCode).toUpperCase()
+        : 'FREE',
+      toPlanCode: SUBSCRIPTION_PLAN_CODES.includes(
+        stripControlCharacters(item.toPlanCode || '').toUpperCase()
+      )
+        ? stripControlCharacters(item.toPlanCode).toUpperCase()
+        : 'FREE',
+      changeType: ['INITIAL', 'UPGRADE', 'DOWNGRADE', 'RENEWAL', 'EXPIRY', 'ADMIN_OVERRIDE'].includes(
+        stripControlCharacters(item.changeType || '').toUpperCase()
+      )
+        ? stripControlCharacters(item.changeType).toUpperCase()
+        : 'UPGRADE',
+      reason: stripControlCharacters(item.reason || '').slice(0, 240),
+      paymentReference: stripControlCharacters(item.paymentReference || ''),
+      changedAt: item.changedAt ? new Date(item.changedAt) : new Date(),
+      changedBy: item.changedBy || null,
+      actorRole: RECIPIENT_ROLES.includes(item.actorRole) ? item.actorRole : 'CREATOR'
+    }));
+}
+
 function normalizeCreatorSubscription(sub, now = new Date()) {
   const current =
     sub && typeof sub.toObject === 'function'
@@ -441,19 +571,62 @@ function normalizeCreatorSubscription(sub, now = new Date()) {
 
   const planConfig = getPlanConfig(current.planCode || 'FREE');
   const planCode = planConfig.code;
-  let status = current.status || 'ACTIVE';
+  let status = SUBSCRIPTION_STATUSES.includes(current.status) ? current.status : 'ACTIVE';
   const startedAt = current.startedAt ? new Date(current.startedAt) : now;
   const expiresAt = current.expiresAt ? new Date(current.expiresAt) : null;
+  const durationDays =
+    current.durationDays === null || isSafeInteger(current.durationDays)
+      ? current.durationDays
+      : planConfig.durationDays;
+
   const paymentReference = stripControlCharacters(current.paymentReference || '');
+  const lastPaymentMethod = normalizePaymentMethod(
+    current.lastPaymentMethod,
+    planCode === 'FREE' ? 'FREE' : 'MANUAL'
+  );
   const paymentVerified = Boolean(current.paymentVerified);
   const paymentVerifiedAt = current.paymentVerifiedAt
     ? new Date(current.paymentVerifiedAt)
     : null;
   const paymentVerifiedBy = current.paymentVerifiedBy || null;
+
+  const rawPendingPlan = stripControlCharacters(current.pendingPlanCode || '').toUpperCase();
+  const pendingPlanCode = SUBSCRIPTION_PLAN_CODES.includes(rawPendingPlan)
+    ? rawPendingPlan
+    : null;
+  const pendingPlanStatus = ['NONE', 'PENDING', 'APPROVED', 'REJECTED', 'CANCELLED'].includes(
+    stripControlCharacters(current.pendingPlanStatus || '').toUpperCase()
+  )
+    ? stripControlCharacters(current.pendingPlanStatus).toUpperCase()
+    : pendingPlanCode
+      ? 'PENDING'
+      : 'NONE';
+  const pendingPaymentReference = stripControlCharacters(current.pendingPaymentReference || '');
+  const pendingPaymentMethod = current.pendingPaymentMethod
+    ? normalizePaymentMethod(current.pendingPaymentMethod, 'MANUAL')
+    : null;
+  const pendingRequestedAt = current.pendingRequestedAt
+    ? new Date(current.pendingRequestedAt)
+    : null;
+
   const activeProductCount = isSafeInteger(current.activeProductCount)
     ? Math.max(0, current.activeProductCount)
     : 0;
   const autoRenew = Boolean(current.autoRenew);
+
+  const permissions = buildPlanPermissionsSnapshot(
+    planConfig,
+    current.permissions && typeof current.permissions === 'object' ? current.permissions : {}
+  );
+  const maxProducts =
+    permissions.maxProducts !== undefined ? permissions.maxProducts : planConfig.maxProducts;
+
+  const billingHistory = normalizeBillingHistory(current.billingHistory);
+  const renewalHistory = normalizeRenewalHistory(current.renewalHistory);
+  const planChangeHistory = normalizePlanChangeHistory(current.planChangeHistory);
+  const expiryNotifiedAt = current.expiryNotifiedAt
+    ? new Date(current.expiryNotifiedAt)
+    : null;
 
   if (planCode === 'FREE') {
     return {
@@ -461,38 +634,99 @@ function normalizeCreatorSubscription(sub, now = new Date()) {
       status: status === 'SUSPENDED' || status === 'CANCELLED' ? status : 'ACTIVE',
       startedAt,
       expiresAt: null,
+      durationDays: null,
       autoRenew: false,
       paymentReference: paymentReference || 'FREE-TIER',
+      lastPaymentMethod: 'FREE',
       paymentVerified: true,
       paymentVerifiedAt: paymentVerifiedAt || startedAt,
       paymentVerifiedBy,
-      maxProducts: SUBSCRIPTION_PLANS.FREE.maxProducts,
+      pendingPlanCode,
+      pendingPlanStatus,
+      pendingPaymentReference,
+      pendingPaymentMethod,
+      pendingRequestedAt,
+      maxProducts,
       activeProductCount,
-      lastRenewedAt: current.lastRenewedAt ? new Date(current.lastRenewedAt) : null
+      permissions: buildPlanPermissionsSnapshot(SUBSCRIPTION_PLANS.FREE, permissions),
+      lastRenewedAt: current.lastRenewedAt ? new Date(current.lastRenewedAt) : null,
+      expiryNotifiedAt,
+      billingHistory,
+      renewalHistory,
+      planChangeHistory
     };
   }
 
   if (expiresAt && !Number.isNaN(expiresAt.getTime()) && expiresAt <= now) {
-    status = 'EXPIRED';
     if (autoRenew && paymentVerified && paymentReference) {
+      const effectiveDuration = durationDays || planConfig.durationDays || 30;
       const renewedStart = now;
-      const renewedExpiry = new Date(
-        now.getTime() + (planConfig.durationDays || 30) * 24 * 60 * 60 * 1000
-      );
+      const renewedExpiry = computeExpiryDate(renewedStart, effectiveDuration);
+      const nextRenewalEntry = {
+        planCode,
+        durationDays: effectiveDuration,
+        previousExpiresAt: expiresAt,
+        newExpiresAt: renewedExpiry,
+        paymentMethod: lastPaymentMethod,
+        paymentReference,
+        amountMinor: planConfig.priceMinor,
+        isAutoRenew: true,
+        renewedAt: renewedStart,
+        renewedBy: paymentVerifiedBy,
+        note: 'Automatic renewal on plan expiry'
+      };
+      const nextBillingEntry = {
+        planCode,
+        amountMinor: planConfig.priceMinor,
+        currency: 'PKR',
+        paymentMethod: lastPaymentMethod,
+        paymentReference,
+        status: 'PAID',
+        paidAt: renewedStart,
+        recordedBy: paymentVerifiedBy,
+        note: 'Auto-renew subscription charge'
+      };
+      const nextPlanChangeEntry = {
+        fromPlanCode: planCode,
+        toPlanCode: planCode,
+        changeType: 'RENEWAL',
+        reason: 'Auto-renewal applied',
+        paymentReference,
+        changedAt: renewedStart,
+        changedBy: paymentVerifiedBy,
+        actorRole: 'CREATOR'
+      };
+
       return {
         planCode,
         status: 'ACTIVE',
         startedAt: renewedStart,
         expiresAt: renewedExpiry,
+        durationDays: effectiveDuration,
         autoRenew: true,
         paymentReference,
+        lastPaymentMethod,
         paymentVerified: true,
         paymentVerifiedAt: paymentVerifiedAt || renewedStart,
         paymentVerifiedBy,
-        maxProducts: planConfig.maxProducts,
+        pendingPlanCode,
+        pendingPlanStatus,
+        pendingPaymentReference,
+        pendingPaymentMethod,
+        pendingRequestedAt,
+        maxProducts,
         activeProductCount,
-        lastRenewedAt: renewedStart
+        permissions,
+        lastRenewedAt: renewedStart,
+        expiryNotifiedAt: null,
+        billingHistory: [...billingHistory, nextBillingEntry],
+        renewalHistory: [...renewalHistory, nextRenewalEntry],
+        planChangeHistory: [...planChangeHistory, nextPlanChangeEntry]
       };
+    }
+
+    if (status === 'ACTIVE') {
+      status = 'EXPIRED';
     }
   }
 
@@ -501,20 +735,40 @@ function normalizeCreatorSubscription(sub, now = new Date()) {
     status,
     startedAt,
     expiresAt,
+    durationDays,
     autoRenew,
     paymentReference,
+    lastPaymentMethod,
     paymentVerified,
     paymentVerifiedAt,
     paymentVerifiedBy,
-    maxProducts: planConfig.maxProducts,
+    pendingPlanCode,
+    pendingPlanStatus,
+    pendingPaymentReference,
+    pendingPaymentMethod,
+    pendingRequestedAt,
+    maxProducts,
     activeProductCount,
-    lastRenewedAt: current.lastRenewedAt ? new Date(current.lastRenewedAt) : null
+    permissions,
+    lastRenewedAt: current.lastRenewedAt ? new Date(current.lastRenewedAt) : null,
+    expiryNotifiedAt,
+    billingHistory,
+    renewalHistory,
+    planChangeHistory
   };
 }
 
 function validateSubscriptionStrict(sub) {
   if (!sub) return;
   const planConfig = getPlanConfig(sub.planCode || 'FREE');
+
+  if (sub.status && !SUBSCRIPTION_STATUSES.includes(sub.status)) {
+    throw new Error(`Invalid subscription status: ${sub.status}`);
+  }
+
+  if (sub.pendingPlanCode) {
+    getPlanConfig(sub.pendingPlanCode);
+  }
 
   if (planConfig.code !== 'FREE') {
     if (!sub.paymentReference || sub.paymentReference.length < 4) {
@@ -574,11 +828,16 @@ function assertCreatorCanCreateProduct(creator, additionalProducts = 1, now = ne
     throw new Error('additionalProducts must be a positive integer.');
   }
 
-  if (sub.maxProducts !== null) {
+  const quota =
+    sub.permissions && sub.permissions.maxProducts !== undefined
+      ? sub.permissions.maxProducts
+      : sub.maxProducts;
+
+  if (quota !== null && quota !== undefined) {
     const projectedCount = (sub.activeProductCount || 0) + additionalProducts;
-    if (projectedCount > sub.maxProducts) {
+    if (projectedCount > quota) {
       throw new Error(
-        `Product quota reached (${sub.activeProductCount}/${sub.maxProducts}) for ${sub.planCode} plan.`
+        `Product quota reached (${sub.activeProductCount}/${quota}) for ${sub.planCode} plan.`
       );
     }
   }
@@ -712,6 +971,50 @@ function buildPayoutAuditEntry({
         }
       : null
   };
+}
+
+async function recordSubscriptionAudit({
+  tenantId = 'default-tenant',
+  creatorId,
+  action,
+  fromPlanCode = null,
+  toPlanCode = null,
+  paymentReference = '',
+  paymentMethod = '',
+  amountMinor = 0,
+  reason = '',
+  actorId = null,
+  actorRole = 'SYSTEM',
+  metadata = {},
+  session = null
+}) {
+  const normalizedTenant = normalizeTenantId(tenantId);
+  if (mongoose.models.AuditLog) {
+    const AuditLogModel = mongoose.model('AuditLog');
+    try {
+      const entry = new AuditLogModel({
+        tenantId: normalizedTenant,
+        entityType: 'CREATOR_SUBSCRIPTION',
+        entityId: creatorId,
+        action,
+        actorId: actorId || creatorId,
+        actorRole,
+        reason: stripControlCharacters(reason).slice(0, 300),
+        metadata: {
+          fromPlanCode,
+          toPlanCode,
+          paymentReference,
+          paymentMethod,
+          amountMinor,
+          ...metadata
+        }
+      });
+      return session ? await entry.save({ session }) : await entry.save();
+    } catch {
+      // Fall back silently if AuditLog schema requires different field names
+    }
+  }
+  return null;
 }
 
 function getUpdatePaths(update) {
@@ -900,16 +1203,216 @@ const customerAddressSchema = new mongoose.Schema(
   }
 );
 
+const subscriptionPermissionsSnapshotSchema = new mongoose.Schema(
+  {
+    maxProducts: {
+      type: Number,
+      default: 10,
+      validate: {
+        validator: (v) => v === null || isSafeInteger(v),
+        message: 'permissions.maxProducts must be a safe integer or null.'
+      }
+    },
+    allowCustomDomain: {
+      type: Boolean,
+      default: false
+    },
+    allowPriorityPayout: {
+      type: Boolean,
+      default: false
+    }
+  },
+  {
+    _id: false,
+    strict: 'throw'
+  }
+);
+
+const subscriptionBillingEntrySchema = new mongoose.Schema(
+  {
+    planCode: {
+      type: String,
+      enum: SUBSCRIPTION_PLAN_CODES,
+      required: true
+    },
+    amountMinor: {
+      type: Number,
+      required: true,
+      min: 0,
+      validate: {
+        validator: isSafeInteger,
+        message: 'billingHistory.amountMinor must be a safe integer.'
+      }
+    },
+    currency: {
+      type: String,
+      trim: true,
+      default: 'PKR'
+    },
+    paymentMethod: {
+      type: String,
+      enum: SUBSCRIPTION_PAYMENT_METHODS,
+      default: 'MANUAL'
+    },
+    paymentReference: {
+      type: String,
+      trim: true,
+      maxlength: 120,
+      default: ''
+    },
+    status: {
+      type: String,
+      enum: ['PAID', 'PENDING', 'FAILED', 'REFUNDED'],
+      default: 'PAID'
+    },
+    paidAt: {
+      type: Date,
+      default: Date.now
+    },
+    recordedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      default: null
+    },
+    note: {
+      type: String,
+      trim: true,
+      maxlength: 240,
+      default: ''
+    }
+  },
+  {
+    _id: true,
+    strict: 'throw'
+  }
+);
+
+const subscriptionRenewalEntrySchema = new mongoose.Schema(
+  {
+    planCode: {
+      type: String,
+      enum: SUBSCRIPTION_PLAN_CODES,
+      required: true
+    },
+    durationDays: {
+      type: Number,
+      default: 30,
+      validate: {
+        validator: (v) => v === null || isSafeInteger(v),
+        message: 'renewalHistory.durationDays must be a safe integer or null.'
+      }
+    },
+    previousExpiresAt: {
+      type: Date,
+      default: null
+    },
+    newExpiresAt: {
+      type: Date,
+      default: null
+    },
+    paymentMethod: {
+      type: String,
+      enum: SUBSCRIPTION_PAYMENT_METHODS,
+      default: 'MANUAL'
+    },
+    paymentReference: {
+      type: String,
+      trim: true,
+      maxlength: 120,
+      default: ''
+    },
+    amountMinor: {
+      type: Number,
+      default: 0,
+      min: 0,
+      validate: {
+        validator: isSafeInteger,
+        message: 'renewalHistory.amountMinor must be a safe integer.'
+      }
+    },
+    isAutoRenew: {
+      type: Boolean,
+      default: false
+    },
+    renewedAt: {
+      type: Date,
+      default: Date.now
+    },
+    renewedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      default: null
+    },
+    note: {
+      type: String,
+      trim: true,
+      maxlength: 240,
+      default: ''
+    }
+  },
+  {
+    _id: true,
+    strict: 'throw'
+  }
+);
+
+const subscriptionPlanChangeEntrySchema = new mongoose.Schema(
+  {
+    fromPlanCode: {
+      type: String,
+      enum: SUBSCRIPTION_PLAN_CODES,
+      required: true
+    },
+    toPlanCode: {
+      type: String,
+      enum: SUBSCRIPTION_PLAN_CODES,
+      required: true
+    },
+    changeType: {
+      type: String,
+      enum: ['INITIAL', 'UPGRADE', 'DOWNGRADE', 'RENEWAL', 'EXPIRY', 'ADMIN_OVERRIDE'],
+      default: 'UPGRADE'
+    },
+    reason: {
+      type: String,
+      trim: true,
+      maxlength: 240,
+      default: ''
+    },
+    paymentReference: {
+      type: String,
+      trim: true,
+      maxlength: 120,
+      default: ''
+    },
+    changedAt: {
+      type: Date,
+      default: Date.now
+    },
+    changedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      default: null
+    },
+    actorRole: {
+      type: String,
+      enum: RECIPIENT_ROLES,
+      default: 'CREATOR'
+    }
+  },
+  {
+    _id: true,
+    strict: 'throw'
+  }
+);
+
 const creatorSubscriptionSchema = new mongoose.Schema(
   {
     planCode: {
       type: String,
-      enum: ['FREE', 'STARTER', 'PRO', 'ENTERPRISE'],
+      enum: SUBSCRIPTION_PLAN_CODES,
       default: 'FREE'
     },
     status: {
       type: String,
-      enum: ['ACTIVE', 'EXPIRED', 'SUSPENDED', 'CANCELLED'],
+      enum: SUBSCRIPTION_STATUSES,
       default: 'ACTIVE'
     },
     startedAt: {
@@ -919,6 +1422,14 @@ const creatorSubscriptionSchema = new mongoose.Schema(
     expiresAt: {
       type: Date,
       default: null
+    },
+    durationDays: {
+      type: Number,
+      default: null,
+      validate: {
+        validator: (v) => v === null || isSafeInteger(v),
+        message: 'durationDays must be a safe integer or null.'
+      }
     },
     autoRenew: {
       type: Boolean,
@@ -930,6 +1441,11 @@ const creatorSubscriptionSchema = new mongoose.Schema(
       maxlength: 120,
       default: 'FREE-TIER'
     },
+    lastPaymentMethod: {
+      type: String,
+      enum: SUBSCRIPTION_PAYMENT_METHODS,
+      default: 'FREE'
+    },
     paymentVerified: {
       type: Boolean,
       default: true
@@ -940,6 +1456,31 @@ const creatorSubscriptionSchema = new mongoose.Schema(
     },
     paymentVerifiedBy: {
       type: mongoose.Schema.Types.ObjectId,
+      default: null
+    },
+    pendingPlanCode: {
+      type: String,
+      enum: [...SUBSCRIPTION_PLAN_CODES, null],
+      default: null
+    },
+    pendingPlanStatus: {
+      type: String,
+      enum: ['NONE', 'PENDING', 'APPROVED', 'REJECTED', 'CANCELLED'],
+      default: 'NONE'
+    },
+    pendingPaymentReference: {
+      type: String,
+      trim: true,
+      maxlength: 120,
+      default: ''
+    },
+    pendingPaymentMethod: {
+      type: String,
+      enum: [...SUBSCRIPTION_PAYMENT_METHODS, null],
+      default: null
+    },
+    pendingRequestedAt: {
+      type: Date,
       default: null
     },
     maxProducts: {
@@ -959,9 +1500,29 @@ const creatorSubscriptionSchema = new mongoose.Schema(
         message: 'activeProductCount must be a safe integer.'
       }
     },
+    permissions: {
+      type: subscriptionPermissionsSnapshotSchema,
+      default: () => ({})
+    },
     lastRenewedAt: {
       type: Date,
       default: null
+    },
+    expiryNotifiedAt: {
+      type: Date,
+      default: null
+    },
+    billingHistory: {
+      type: [subscriptionBillingEntrySchema],
+      default: []
+    },
+    renewalHistory: {
+      type: [subscriptionRenewalEntrySchema],
+      default: []
+    },
+    planChangeHistory: {
+      type: [subscriptionPlanChangeEntrySchema],
+      default: []
     }
   },
   {
@@ -2220,20 +2781,101 @@ async function verifyCreatorAccount({
   return creator;
 }
 
+async function requestPendingSubscription({
+  tenantId = 'default-tenant',
+  creatorId,
+  planCode,
+  paymentReference = '',
+  paymentMethod = 'MANUAL',
+  actorId = null,
+  actorRole = 'CREATOR',
+  session = null
+}) {
+  const plan = getPlanConfig(planCode);
+  const cleanRef = stripControlCharacters(paymentReference || '');
+  const cleanMethod = normalizePaymentMethod(
+    paymentMethod,
+    plan.code === 'FREE' ? 'FREE' : 'MANUAL'
+  );
+
+  const CreatorModel = mongoose.model('Creator');
+  const q = CreatorModel.findOne({
+    _id: creatorId,
+    tenantId: normalizeTenantId(tenantId)
+  });
+  if (session) q.session(session);
+  const creator = await q;
+  if (!creator) throw new Error('Creator not found.');
+
+  const now = new Date();
+  const currentSub = normalizeCreatorSubscription(creator.subscription, now);
+
+  creator.subscription = {
+    ...currentSub,
+    pendingPlanCode: plan.code,
+    pendingPlanStatus: 'PENDING',
+    pendingPaymentReference: cleanRef,
+    pendingPaymentMethod: cleanMethod,
+    pendingRequestedAt: now
+  };
+
+  await (session ? creator.save({ session }) : creator.save());
+
+  await recordSubscriptionAudit({
+    tenantId: creator.tenantId,
+    creatorId: creator._id,
+    action: 'SUBSCRIPTION_PENDING_REQUESTED',
+    fromPlanCode: currentSub.planCode,
+    toPlanCode: plan.code,
+    paymentReference: cleanRef,
+    paymentMethod: cleanMethod,
+    amountMinor: plan.priceMinor,
+    reason: `Pending subscription request for ${plan.code}`,
+    actorId: actorId || creator._id,
+    actorRole,
+    session
+  });
+
+  await createNotification({
+    tenantId: creator.tenantId,
+    recipientId: creator._id,
+    recipientRole: creator.role,
+    type: 'SUBSCRIPTION_PENDING',
+    title: `Subscription Pending (${plan.code})`,
+    message: `Your request for the ${plan.code} plan is pending payment confirmation.`,
+    metadata: {
+      planCode: plan.code,
+      paymentReference: cleanRef,
+      paymentMethod: cleanMethod
+    },
+    session
+  });
+
+  return creator;
+}
+
 async function activateOrRenewCreatorSubscription({
   tenantId = 'default-tenant',
   creatorId,
   planCode,
   paymentReference,
+  paymentMethod = 'MANUAL',
+  amountMinor = null,
+  durationDays = null,
   paymentVerified = false,
   autoRenew = false,
   actorId = null,
   actorRole = 'CREATOR',
   isRenewal = false,
+  reason = '',
   session = null
 }) {
   const plan = getPlanConfig(planCode);
   const cleanRef = stripControlCharacters(paymentReference || '');
+  const cleanMethod = normalizePaymentMethod(
+    paymentMethod,
+    plan.code === 'FREE' ? 'FREE' : 'MANUAL'
+  );
 
   if (plan.code !== 'FREE' && cleanRef.length < 4) {
     throw new Error('Valid paymentReference is required for paid subscription plans.');
@@ -2263,6 +2905,13 @@ async function activateOrRenewCreatorSubscription({
     );
   }
 
+  const effectiveDuration =
+    plan.code === 'FREE'
+      ? null
+      : isSafeInteger(durationDays) && durationDays > 0
+        ? durationDays
+        : plan.durationDays || 30;
+
   const baseStart =
     isRenewal &&
     currentSub.planCode === plan.code &&
@@ -2272,42 +2921,146 @@ async function activateOrRenewCreatorSubscription({
       : now;
 
   const expiresAt =
-    plan.code === 'FREE' || !plan.durationDays
+    plan.code === 'FREE' || !effectiveDuration
       ? null
-      : new Date(baseStart.getTime() + plan.durationDays * 24 * 60 * 60 * 1000);
+      : computeExpiryDate(baseStart, effectiveDuration);
+
+  const effectiveAmount =
+    isSafeInteger(amountMinor) && amountMinor >= 0 ? amountMinor : plan.priceMinor;
+  const effectiveRef = plan.code === 'FREE' ? 'FREE-TIER' : cleanRef;
+
+  const planOrder = { FREE: 0, STARTER: 1, PRO: 2, ENTERPRISE: 3 };
+  const isSamePlan = currentSub.planCode === plan.code;
+  const changeType = isRenewal
+    ? 'RENEWAL'
+    : actorRole === 'ADMIN' || actorRole === 'SUPER_ADMIN'
+      ? 'ADMIN_OVERRIDE'
+      : isSamePlan
+        ? 'INITIAL'
+        : planOrder[plan.code] > planOrder[currentSub.planCode]
+          ? 'UPGRADE'
+          : 'DOWNGRADE';
+
+  const billingEntry = {
+    planCode: plan.code,
+    amountMinor: effectiveAmount,
+    currency: 'PKR',
+    paymentMethod: cleanMethod,
+    paymentReference: effectiveRef,
+    status: 'PAID',
+    paidAt: now,
+    recordedBy: actorId || null,
+    note:
+      stripControlCharacters(reason) ||
+      (isRenewal ? `Renewal payment for ${plan.code}` : `Activation payment for ${plan.code}`)
+  };
+
+  const renewalEntry = isRenewal
+    ? {
+        planCode: plan.code,
+        durationDays: effectiveDuration,
+        previousExpiresAt: currentSub.expiresAt || null,
+        newExpiresAt: expiresAt,
+        paymentMethod: cleanMethod,
+        paymentReference: effectiveRef,
+        amountMinor: effectiveAmount,
+        isAutoRenew: Boolean(autoRenew),
+        renewedAt: now,
+        renewedBy: actorId || null,
+        note: stripControlCharacters(reason) || `Renewed ${plan.code} plan`
+      }
+    : null;
+
+  const planChangeEntry = {
+    fromPlanCode: currentSub.planCode,
+    toPlanCode: plan.code,
+    changeType,
+    reason:
+      stripControlCharacters(reason) ||
+      `${changeType}: ${currentSub.planCode} -> ${plan.code}`,
+    paymentReference: effectiveRef,
+    changedAt: now,
+    changedBy: actorId || null,
+    actorRole
+  };
+
+  const permissions = buildPlanPermissionsSnapshot(plan);
 
   creator.subscription = {
+    ...currentSub,
     planCode: plan.code,
     status: 'ACTIVE',
-    startedAt: isRenewal && currentSub.planCode === plan.code ? currentSub.startedAt : now,
+    startedAt: isRenewal && isSamePlan ? currentSub.startedAt : now,
     expiresAt,
+    durationDays: effectiveDuration,
     autoRenew: plan.code === 'FREE' ? false : Boolean(autoRenew),
-    paymentReference: plan.code === 'FREE' ? 'FREE-TIER' : cleanRef,
+    paymentReference: effectiveRef,
+    lastPaymentMethod: cleanMethod,
     paymentVerified: true,
     paymentVerifiedAt: now,
     paymentVerifiedBy: actorId || null,
-    maxProducts: plan.maxProducts,
+    pendingPlanCode:
+      currentSub.pendingPlanCode === plan.code ? null : currentSub.pendingPlanCode,
+    pendingPlanStatus:
+      currentSub.pendingPlanCode === plan.code ? 'APPROVED' : currentSub.pendingPlanStatus,
+    pendingPaymentReference:
+      currentSub.pendingPlanCode === plan.code ? '' : currentSub.pendingPaymentReference,
+    pendingPaymentMethod:
+      currentSub.pendingPlanCode === plan.code ? null : currentSub.pendingPaymentMethod,
+    pendingRequestedAt:
+      currentSub.pendingPlanCode === plan.code ? null : currentSub.pendingRequestedAt,
+    maxProducts: permissions.maxProducts,
     activeProductCount: currentSub.activeProductCount || 0,
-    lastRenewedAt: isRenewal ? now : currentSub.lastRenewedAt
+    permissions,
+    lastRenewedAt: isRenewal ? now : currentSub.lastRenewedAt,
+    expiryNotifiedAt: null,
+    billingHistory: [...(currentSub.billingHistory || []), billingEntry],
+    renewalHistory: renewalEntry
+      ? [...(currentSub.renewalHistory || []), renewalEntry]
+      : currentSub.renewalHistory || [],
+    planChangeHistory: [...(currentSub.planChangeHistory || []), planChangeEntry]
   };
 
   await (session ? creator.save({ session }) : creator.save());
+
+  await recordSubscriptionAudit({
+    tenantId: creator.tenantId,
+    creatorId: creator._id,
+    action: isRenewal ? 'SUBSCRIPTION_RENEWED' : 'SUBSCRIPTION_ACTIVATED',
+    fromPlanCode: currentSub.planCode,
+    toPlanCode: plan.code,
+    paymentReference: effectiveRef,
+    paymentMethod: cleanMethod,
+    amountMinor: effectiveAmount,
+    reason: planChangeEntry.reason,
+    actorId: actorId || creator._id,
+    actorRole,
+    metadata: { expiresAt, durationDays: effectiveDuration, changeType },
+    session
+  });
+
+  const notifType = isRenewal
+    ? 'SUBSCRIPTION_RENEWED'
+    : changeType === 'UPGRADE' || changeType === 'DOWNGRADE'
+      ? 'SUBSCRIPTION_CHANGED'
+      : 'SUBSCRIPTION_ACTIVATED';
 
   await createNotification({
     tenantId: creator.tenantId,
     recipientId: creator._id,
     recipientRole: creator.role,
-    type: isRenewal ? 'SUBSCRIPTION_RENEWED' : 'SUBSCRIPTION_ACTIVATED',
+    type: notifType,
     title: isRenewal
       ? `Subscription Renewed (${plan.code})`
       : `Subscription Activated (${plan.code})`,
     message:
       plan.code === 'FREE'
         ? 'Your account is now on the FREE plan.'
-        : `Your ${plan.code} plan is active (Ref: ${cleanRef}) until ${expiresAt.toISOString()}.`,
+        : `Your ${plan.code} plan is active (Ref: ${effectiveRef}) until ${expiresAt.toISOString()}.`,
     metadata: {
       planCode: plan.code,
-      paymentReference: creator.subscription.paymentReference,
+      paymentReference: effectiveRef,
+      paymentMethod: cleanMethod,
       expiresAt,
       actorId,
       actorRole
@@ -2336,15 +3089,46 @@ async function checkAndNotifySubscriptionLifecycle({
 
   const sub = normalizeCreatorSubscription(creator.subscription, now);
   if (sub.planCode === 'FREE' || !sub.expiresAt) {
-    return { creator, state: 'FREE' };
+    return { creator, state: 'FREE', remainingDays: null };
   }
 
+  const remainingDays = computeRemainingDays(sub.expiresAt, now);
   const msRemaining = new Date(sub.expiresAt).getTime() - now.getTime();
   const windowMs = expiringWindowDays * 24 * 60 * 60 * 1000;
 
   if (msRemaining <= 0 && !sub.autoRenew) {
-    creator.subscription = { ...sub, status: 'EXPIRED' };
+    const planChangeEntry = {
+      fromPlanCode: sub.planCode,
+      toPlanCode: sub.planCode,
+      changeType: 'EXPIRY',
+      reason: 'Subscription term expired',
+      paymentReference: sub.paymentReference,
+      changedAt: now,
+      changedBy: null,
+      actorRole: 'CREATOR'
+    };
+
+    creator.subscription = {
+      ...sub,
+      status: 'EXPIRED',
+      expiryNotifiedAt: now,
+      planChangeHistory: [...(sub.planChangeHistory || []), planChangeEntry]
+    };
     await (session ? creator.save({ session }) : creator.save());
+
+    await recordSubscriptionAudit({
+      tenantId: creator.tenantId,
+      creatorId: creator._id,
+      action: 'SUBSCRIPTION_EXPIRED',
+      fromPlanCode: sub.planCode,
+      toPlanCode: sub.planCode,
+      paymentReference: sub.paymentReference,
+      paymentMethod: sub.lastPaymentMethod,
+      reason: 'Subscription expired',
+      actorRole: 'CREATOR',
+      session
+    });
+
     await createNotification({
       tenantId: creator.tenantId,
       recipientId: creator._id,
@@ -2355,10 +3139,16 @@ async function checkAndNotifySubscriptionLifecycle({
       metadata: { planCode: sub.planCode, expiresAt: sub.expiresAt },
       session
     });
-    return { creator, state: 'EXPIRED' };
+    return { creator, state: 'EXPIRED', remainingDays: 0 };
   }
 
   if (msRemaining > 0 && msRemaining <= windowMs) {
+    creator.subscription = {
+      ...sub,
+      expiryNotifiedAt: now
+    };
+    await (session ? creator.save({ session }) : creator.save());
+
     await createNotification({
       tenantId: creator.tenantId,
       recipientId: creator._id,
@@ -2366,13 +3156,13 @@ async function checkAndNotifySubscriptionLifecycle({
       type: 'SUBSCRIPTION_EXPIRING',
       title: 'Subscription Expiring Soon',
       message: `Your ${sub.planCode} plan will expire on ${new Date(sub.expiresAt).toISOString()}.`,
-      metadata: { planCode: sub.planCode, expiresAt: sub.expiresAt },
+      metadata: { planCode: sub.planCode, expiresAt: sub.expiresAt, remainingDays },
       session
     });
-    return { creator, state: 'EXPIRING' };
+    return { creator, state: 'EXPIRING', remainingDays };
   }
 
-  return { creator, state: 'ACTIVE' };
+  return { creator, state: 'ACTIVE', remainingDays };
 }
 
 async function updateCreatorPayoutMethodWithAudit({
@@ -2605,6 +3395,8 @@ customerSchema.set('toObject', { transform: removeSensitiveUserFields });
 creatorSchema.index({ tenantId: 1, storeSlug: 1 }, { unique: true });
 creatorSchema.index({ tenantId: 1, email: 1 }, { unique: true });
 creatorSchema.index({ tenantId: 1, accountStatus: 1, isDeleted: 1 });
+creatorSchema.index({ tenantId: 1, 'subscription.planCode': 1, 'subscription.status': 1 });
+creatorSchema.index({ tenantId: 1, 'subscription.expiresAt': 1 });
 creatorSchema.index({ role: 1 });
 
 customerSchema.index({ tenantId: 1, email: 1 }, { unique: true });
@@ -2632,11 +3424,18 @@ module.exports = {
   Customer,
   Notification,
   customerAddressSchema,
+  subscriptionPermissionsSnapshotSchema,
+  subscriptionBillingEntrySchema,
+  subscriptionRenewalEntrySchema,
+  subscriptionPlanChangeEntrySchema,
   creatorSubscriptionSchema,
   creatorPayoutMethodSchema,
   payoutMethodAuditSchema,
   notificationSchema,
   SUBSCRIPTION_PLANS,
+  SUBSCRIPTION_PLAN_CODES,
+  SUBSCRIPTION_STATUSES,
+  SUBSCRIPTION_PAYMENT_METHODS,
   NOTIFICATION_TYPES,
   RECIPIENT_ROLES,
   pkMobilePattern,
@@ -2658,6 +3457,10 @@ module.exports = {
   validateCustomerSignupPayload,
   issueSessionJti,
   getPlanConfig,
+  normalizePaymentMethod,
+  buildPlanPermissionsSnapshot,
+  computeExpiryDate,
+  computeRemainingDays,
   normalizeCreatorSubscription,
   validateSubscriptionStrict,
   isSubscriptionActive,
@@ -2666,6 +3469,7 @@ module.exports = {
   validatePayoutMethodStrict,
   assertFinancialBalanceIntegrity,
   buildPayoutAuditEntry,
+  recordSubscriptionAudit,
   createNotification,
   notifyAdminsAndSuperAdmins,
   markNotificationAsRead,
@@ -2680,6 +3484,7 @@ module.exports = {
   revokeUserSession,
   setCreatorAccountStatus,
   verifyCreatorAccount,
+  requestPendingSubscription,
   activateOrRenewCreatorSubscription,
   checkAndNotifySubscriptionLifecycle,
   updateCreatorPayoutMethodWithAudit,
