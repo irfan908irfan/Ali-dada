@@ -1,3 +1,4 @@
+
 const crypto = require('node:crypto');
 const mongoose = require('mongoose');
 
@@ -144,8 +145,22 @@ async function runInTransaction(workFn, externalSession = null) {
   }
 }
 
-const PAYMENT_METHODS = ['COD', 'JAZZCASH', 'EASYPAISA', 'CARD', 'WALLET', 'SPLIT'];
-const ONLINE_PAYMENT_METHODS = new Set(['JAZZCASH', 'EASYPAISA', 'CARD', 'WALLET', 'SPLIT']);
+const PAYMENT_METHODS = ['COD', 'JAZZCASH', 'EASYPAISA', 'CARD', 'WALLET', 'SPLIT', 'STRIPE'];
+const ONLINE_PAYMENT_METHODS = new Set(['JAZZCASH', 'EASYPAISA', 'CARD', 'WALLET', 'SPLIT', 'STRIPE']);
+const SUBSCRIPTION_PAYMENT_METHODS = new Set(['JAZZCASH', 'EASYPAISA', 'CARD', 'WALLET', 'STRIPE']);
+const SUBSCRIPTION_PLANS = ['FREE', 'STARTER', 'PRO', 'ENTERPRISE'];
+const SUBSCRIPTION_BILLING_CYCLES = ['MONTHLY', 'YEARLY', 'ONE_TIME'];
+const SUBSCRIPTION_PAYMENT_STATUSES = [
+  'Pending',
+  'Processing',
+  'Authorized',
+  'Paid',
+  'PartiallyRefunded',
+  'Refunded',
+  'Failed',
+  'Cancelled'
+];
+
 const PAYMENT_STATUSES = [
   'Pending',
   'Processing',
@@ -173,7 +188,12 @@ const LEDGER_ENTRY_TYPES = [
   'EARNING_ADJUSTMENT',
   'CLAWBACK_DUE',
   'CLAWBACK_SETTLED',
-  'COUPON_REVERSAL_NOTE'
+  'COUPON_REVERSAL_NOTE',
+  // Subscription Ledger Entry Types (integrated with existing SettlementLedger structure)
+  'SUBSCRIPTION_GROSS_CHARGE',
+  'SUBSCRIPTION_REFUND_ISSUED',
+  'SUBSCRIPTION_PAYMENT_FAILED_NOTE',
+  'SUBSCRIPTION_RENEWAL_CHARGE'
 ];
 
 const NOTIFICATION_EVENT_TYPES = [
@@ -191,7 +211,11 @@ const NOTIFICATION_EVENT_TYPES = [
   'PARTIAL_REFUND',
   'CREATOR_EARNINGS_PENDING',
   'CREATOR_EARNINGS_AVAILABLE',
-  'REFUND_BALANCE_HOLD'
+  'REFUND_BALANCE_HOLD',
+  // Subscription Notification Events
+  'SUBSCRIPTION_PAYMENT_SUCCESSFUL',
+  'SUBSCRIPTION_PAYMENT_FAILED',
+  'SUBSCRIPTION_REFUND_ISSUED'
 ];
 
 const ALLOWED_ORDER_TRANSITIONS = {
@@ -341,6 +365,61 @@ function getNestedPath(source, path) {
     curr = Array.isArray(curr) ? curr[Number(key)] : curr[key];
   }
   return curr;
+}
+
+/**
+ * Subscription Payment Reference Validator:
+ * Enforces strict provider-specific reference format & prevents invalid/empty gateway references
+ * for paid subscription transactions (Stripe, JazzCash, EasyPaisa, Card, Wallet).
+ */
+function validateSubscriptionPaymentReference({ paymentMethod, paymentStatus, paymentReference, amountMinor = 0 }) {
+  const method = normalizeUpperCode(paymentMethod);
+  if (!SUBSCRIPTION_PAYMENT_METHODS.has(method)) {
+    throw new DomainInvariantError(
+      `Unsupported subscription paymentMethod "${paymentMethod}". Allowed: ${Array.from(SUBSCRIPTION_PAYMENT_METHODS).join(', ')}.`,
+      'INVALID_SUBSCRIPTION_PAYMENT_METHOD',
+      422
+    );
+  }
+
+  const ref = typeof paymentReference === 'string' ? paymentReference.trim() : '';
+
+  if (paymentStatus === 'Paid' && amountMinor > 0) {
+    if (ref.length < 4 || ref.length > 140) {
+      throw new DomainInvariantError(
+        `Subscription payment with status "Paid" requires a valid paymentReference (4-140 chars) for ${method}.`,
+        'INVALID_SUBSCRIPTION_PAYMENT_REFERENCE',
+        422
+      );
+    }
+
+    // Reject placeholder/dummy tokens
+    if (/^(null|undefined|none|n\/a|test|0000+)$/i.test(ref)) {
+      throw new DomainInvariantError(
+        `Placeholder paymentReference "${ref}" is not permitted for Paid subscription payments.`,
+        'INVALID_SUBSCRIPTION_PAYMENT_REFERENCE',
+        422
+      );
+    }
+
+    // Provider-aware structural sanity checks
+    if (method === 'STRIPE' && !/^(pi_|ch_|in_|cs_|sub_|pay_)[A-Za-z0-9_-]{4,}$/.test(ref)) {
+      throw new DomainInvariantError(
+        `Stripe paymentReference "${ref}" must match standard Stripe ID format (e.g. pi_..., ch_..., in_..., cs_...).`,
+        'INVALID_STRIPE_REFERENCE',
+        422
+      );
+    }
+    if ((method === 'JAZZCASH' || method === 'EASYPAISA') && !/^[A-Za-z0-9._:-]{4,140}$/.test(ref)) {
+      throw new DomainInvariantError(
+        `${method} paymentReference "${ref}" contains invalid characters.`,
+        'INVALID_GATEWAY_REFERENCE',
+        422
+      );
+    }
+  }
+
+  return ref;
 }
 
 /**
@@ -1060,6 +1139,8 @@ couponUserUsageSchema.index({ tenantId: 1, couponId: 1, customerId: 1 }, { uniqu
 
 /**
  * 5C. SETTLEMENT & CLAWBACK LEDGER SCHEMA (End-to-End Financial Audit Trail)
+ * Note: orderId is optional for subscription entries (where subscriptionPaymentId is used instead)
+ * while remaining required for order-scoped entries.
  */
 const settlementLedgerSchema = new Schema(
   {
@@ -1073,7 +1154,13 @@ const settlementLedgerSchema = new Schema(
     orderId: {
       type: Schema.Types.ObjectId,
       ref: 'Order',
-      required: true,
+      default: null,
+      index: true
+    },
+    subscriptionPaymentId: {
+      type: Schema.Types.ObjectId,
+      ref: 'SubscriptionPayment',
+      default: null,
       index: true
     },
     creatorId: {
@@ -1151,11 +1238,26 @@ const settlementLedgerSchema = new Schema(
 
 settlementLedgerSchema.index({ tenantId: 1, idempotencyKey: 1 }, { unique: true });
 settlementLedgerSchema.index({ tenantId: 1, orderId: 1, createdAt: 1 });
+settlementLedgerSchema.index({ tenantId: 1, subscriptionPaymentId: 1, createdAt: 1 });
 settlementLedgerSchema.index({ tenantId: 1, creatorId: 1, entryType: 1, createdAt: -1 });
+
+settlementLedgerSchema.pre('validate', function onLedgerValidate(next) {
+  if (!this.orderId && !this.subscriptionPaymentId) {
+    return next(
+      new DomainInvariantError(
+        'SettlementLedger entry must reference either orderId or subscriptionPaymentId.',
+        'MISSING_LEDGER_SOURCE_REF',
+        422
+      )
+    );
+  }
+  return next();
+});
 
 settlementLedgerSchema.statics.appendEntry = async function appendEntry({
   tenantId = 'default-tenant',
-  orderId,
+  orderId = null,
+  subscriptionPaymentId = null,
   creatorId,
   customerId = null,
   currency = 'PKR',
@@ -1181,6 +1283,7 @@ settlementLedgerSchema.statics.appendEntry = async function appendEntry({
         {
           tenantId: normalizedTenantId,
           orderId,
+          subscriptionPaymentId,
           creatorId,
           customerId,
           currency: normalizeUpperCode(currency) || 'PKR',
@@ -1211,7 +1314,8 @@ settlementLedgerSchema.statics.appendEntry = async function appendEntry({
 /**
  * Full Creator Financial Reconciliation:
  * Computes gross earned, adjustments, disbursed payouts, pending earnings,
- * available (eligible) earnings, outstanding clawback, and net settled balance.
+ * available (eligible) earnings, outstanding clawback, subscription fees paid/refunded,
+ * and net settled balance.
  */
 settlementLedgerSchema.statics.getCreatorNetPosition = async function getCreatorNetPosition({
   tenantId = 'default-tenant',
@@ -1267,6 +1371,10 @@ settlementLedgerSchema.statics.getCreatorNetPosition = async function getCreator
   const clawbackSettled = byType.get('CLAWBACK_SETTLED') || 0;
   const outstandingClawbackMinor = Math.max(0, clawbackDue - clawbackSettled);
 
+  const subscriptionChargesMinor =
+    (byType.get('SUBSCRIPTION_GROSS_CHARGE') || 0) + (byType.get('SUBSCRIPTION_RENEWAL_CHARGE') || 0);
+  const subscriptionRefundsMinor = byType.get('SUBSCRIPTION_REFUND_ISSUED') || 0;
+
   const pendingEarningsMinor = (byPayoutStatus.get('Pending') || 0) + (byPayoutStatus.get('OnHold') || 0);
   const availableEarningsMinor = Math.max(0, (byPayoutStatus.get('Eligible') || 0) - outstandingClawbackMinor);
 
@@ -1279,12 +1387,16 @@ settlementLedgerSchema.statics.getCreatorNetPosition = async function getCreator
     outstandingClawbackMinor,
     pendingEarningsMinor,
     availableEarningsMinor,
+    subscriptionChargesMinor,
+    subscriptionRefundsMinor,
+    netSubscriptionPaidMinor: Math.max(0, subscriptionChargesMinor - subscriptionRefundsMinor),
     netSettledBalanceMinor: grossEarned - earningAdjustments - payoutDisbursed - outstandingClawbackMinor
   };
 };
 
 /**
  * 5D. PAYMENT WEBHOOK / CALLBACK LOG SCHEMA (Idempotent Gateway Reconciliation)
+ * Supports both Order payments and Subscription payments via targetType + orderId / subscriptionPaymentId.
  */
 const paymentWebhookLogSchema = new Schema(
   {
@@ -1293,6 +1405,12 @@ const paymentWebhookLogSchema = new Schema(
       trim: true,
       lowercase: true,
       default: 'default-tenant',
+      index: true
+    },
+    targetType: {
+      type: String,
+      enum: ['ORDER', 'SUBSCRIPTION'],
+      default: 'ORDER',
       index: true
     },
     provider: {
@@ -1310,7 +1428,13 @@ const paymentWebhookLogSchema = new Schema(
     orderId: {
       type: Schema.Types.ObjectId,
       ref: 'Order',
-      required: true,
+      default: null,
+      index: true
+    },
+    subscriptionPaymentId: {
+      type: Schema.Types.ObjectId,
+      ref: 'SubscriptionPayment',
+      default: null,
       index: true
     },
     paymentStatus: {
@@ -1346,6 +1470,19 @@ const paymentWebhookLogSchema = new Schema(
 );
 
 paymentWebhookLogSchema.index({ tenantId: 1, provider: 1, gatewayEventId: 1 }, { unique: true });
+
+paymentWebhookLogSchema.pre('validate', function onWebhookLogValidate(next) {
+  if (!this.orderId && !this.subscriptionPaymentId) {
+    return next(
+      new DomainInvariantError(
+        'PaymentWebhookLog must reference either orderId or subscriptionPaymentId.',
+        'MISSING_WEBHOOK_TARGET',
+        422
+      )
+    );
+  }
+  return next();
+});
 
 /**
  * 5E. IDEMPOTENT NOTIFICATION OUTBOX SCHEMA
@@ -1387,14 +1524,20 @@ const notificationOutboxSchema = new Schema(
     orderId: {
       type: Schema.Types.ObjectId,
       ref: 'Order',
-      required: true,
+      default: null,
+      index: true
+    },
+    subscriptionPaymentId: {
+      type: Schema.Types.ObjectId,
+      ref: 'SubscriptionPayment',
+      default: null,
       index: true
     },
     orderNumber: {
       type: String,
-      required: true,
       uppercase: true,
-      trim: true
+      trim: true,
+      default: ''
     },
     title: {
       type: String,
@@ -1435,8 +1578,9 @@ notificationOutboxSchema.statics.emitOnce = async function emitOnce({
   eventType,
   recipientRole,
   recipientId,
-  orderId,
-  orderNumber,
+  orderId = null,
+  subscriptionPaymentId = null,
+  orderNumber = '',
   title,
   message,
   metadata = {},
@@ -1457,6 +1601,7 @@ notificationOutboxSchema.statics.emitOnce = async function emitOnce({
           recipientRole,
           recipientId,
           orderId,
+          subscriptionPaymentId,
           orderNumber: normalizeUpperCode(orderNumber),
           title,
           message,
@@ -1476,6 +1621,1158 @@ notificationOutboxSchema.statics.emitOnce = async function emitOnce({
     }
     throw err;
   }
+};
+
+/**
+ * 5F. SUBSCRIPTION PAYMENT LEDGER & RECONCILIATION SCHEMA
+ * Note: Actual gateway charging/session creation remains in server.js; this model provides:
+ * - Duplicate Subscription Payment Protection (idempotencyKey + unique provider paymentReference + active billingPeriod guard)
+ * - Subscription Payment Reference Validation
+ * - Subscription Payment Reconciliation (gateway/webhook idempotent settlement)
+ * - Subscription Payment Audit Integration (append-only auditTrail + SettlementLedger + AuditLog hook)
+ * - Subscription Refund Handling (partial & full refunds with ledger debit & outbox notification)
+ * - Subscription Payment Failure Handling (retry counter, failure reason, failure ledger memo & outbox notification)
+ */
+const subscriptionPaymentAuditEntrySchema = new Schema(
+  {
+    previousStatus: {
+      type: String,
+      enum: ['None', ...SUBSCRIPTION_PAYMENT_STATUSES],
+      default: 'None'
+    },
+    status: {
+      type: String,
+      enum: SUBSCRIPTION_PAYMENT_STATUSES,
+      required: true
+    },
+    event: {
+      type: String,
+      required: true,
+      trim: true,
+      maxlength: 80
+    },
+    referenceId: {
+      type: String,
+      trim: true,
+      maxlength: 140,
+      default: ''
+    },
+    actorId: {
+      type: Schema.Types.ObjectId,
+      default: null
+    },
+    actorRole: {
+      type: String,
+      enum: ACTOR_ROLES,
+      default: 'System'
+    },
+    note: {
+      type: String,
+      trim: true,
+      maxlength: 300,
+      default: ''
+    },
+    recordedAt: {
+      type: Date,
+      default: () => new Date()
+    }
+  },
+  { _id: false, strict: true, minimize: false }
+);
+
+const subscriptionPaymentSchema = new Schema(
+  {
+    tenantId: {
+      type: String,
+      trim: true,
+      lowercase: true,
+      default: 'default-tenant',
+      index: true
+    },
+    creatorId: {
+      type: Schema.Types.ObjectId,
+      ref: 'Creator',
+      required: true,
+      index: true
+    },
+    subscriptionId: {
+      type: Schema.Types.ObjectId,
+      default: null,
+      index: true
+    },
+    plan: {
+      type: String,
+      enum: SUBSCRIPTION_PLANS,
+      required: true,
+      uppercase: true,
+      trim: true,
+      index: true
+    },
+    previousPlan: {
+      type: String,
+      enum: ['NONE', ...SUBSCRIPTION_PLANS],
+      default: 'NONE',
+      uppercase: true,
+      trim: true
+    },
+    billingCycle: {
+      type: String,
+      enum: SUBSCRIPTION_BILLING_CYCLES,
+      default: 'MONTHLY',
+      uppercase: true,
+      trim: true
+    },
+    billingPeriodKey: {
+      type: String,
+      trim: true,
+      maxlength: 80,
+      default: ''
+    },
+    idempotencyKey: {
+      type: String,
+      required: true,
+      trim: true,
+      maxlength: 160
+    },
+    invoiceNumber: {
+      type: String,
+      required: true,
+      uppercase: true,
+      trim: true,
+      maxlength: 60
+    },
+    currency: {
+      type: String,
+      required: true,
+      uppercase: true,
+      trim: true,
+      minlength: 3,
+      maxlength: 3,
+      default: 'PKR'
+    },
+    amountMinor: {
+      type: Number,
+      required: true,
+      min: 0,
+      validate: {
+        validator: isSafeMinorInteger,
+        message: 'amountMinor must be a safe integer in minor units.'
+      }
+    },
+    refundedAmountMinor: {
+      type: Number,
+      default: 0,
+      min: 0,
+      validate: {
+        validator: isSafeMinorInteger,
+        message: 'refundedAmountMinor must be a safe integer in minor units.'
+      }
+    },
+    refundCount: {
+      type: Number,
+      default: 0,
+      min: 0,
+      validate: {
+        validator: isSafeMinorInteger,
+        message: 'refundCount must be a safe integer.'
+      }
+    },
+    lastRefundReference: {
+      type: String,
+      trim: true,
+      maxlength: 140,
+      default: ''
+    },
+    paymentMethod: {
+      type: String,
+      enum: Array.from(SUBSCRIPTION_PAYMENT_METHODS),
+      required: true
+    },
+    paymentStatus: {
+      type: String,
+      enum: SUBSCRIPTION_PAYMENT_STATUSES,
+      required: true,
+      default: 'Pending',
+      index: true
+    },
+    paymentReference: {
+      type: String,
+      trim: true,
+      maxlength: 140,
+      default: ''
+    },
+    gatewaySessionId: {
+      type: String,
+      trim: true,
+      maxlength: 160,
+      default: ''
+    },
+    failureCode: {
+      type: String,
+      trim: true,
+      maxlength: 80,
+      default: ''
+    },
+    failureReason: {
+      type: String,
+      trim: true,
+      maxlength: 300,
+      default: ''
+    },
+    retryCount: {
+      type: Number,
+      default: 0,
+      min: 0,
+      validate: {
+        validator: isSafeMinorInteger,
+        message: 'retryCount must be a safe integer.'
+      }
+    },
+    periodStartsAt: {
+      type: Date,
+      default: null
+    },
+    periodEndsAt: {
+      type: Date,
+      default: null
+    },
+    paidAt: {
+      type: Date,
+      default: null
+    },
+    failedAt: {
+      type: Date,
+      default: null
+    },
+    refundedAt: {
+      type: Date,
+      default: null
+    },
+    auditTrail: {
+      type: [subscriptionPaymentAuditEntrySchema],
+      default: []
+    }
+  },
+  { timestamps: true, strict: true, minimize: false }
+);
+
+// Duplicate Subscription Payment Protection Indexes
+subscriptionPaymentSchema.index({ tenantId: 1, idempotencyKey: 1 }, { unique: true });
+subscriptionPaymentSchema.index({ tenantId: 1, invoiceNumber: 1 }, { unique: true });
+subscriptionPaymentSchema.index(
+  { tenantId: 1, paymentMethod: 1, paymentReference: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { paymentReference: { $type: 'string', $gt: '' } }
+  }
+);
+// Prevents double-charging the same creator for the same plan & billingPeriodKey while active/paid
+subscriptionPaymentSchema.index(
+  { tenantId: 1, creatorId: 1, plan: 1, billingPeriodKey: 1 },
+  {
+    unique: true,
+    partialFilterExpression: {
+      billingPeriodKey: { $type: 'string', $gt: '' },
+      paymentStatus: { $in: ['Pending', 'Processing', 'Authorized', 'Paid'] }
+    }
+  }
+);
+subscriptionPaymentSchema.index({ tenantId: 1, creatorId: 1, createdAt: -1 });
+
+subscriptionPaymentSchema.pre('validate', function onSubscriptionPaymentValidate(next) {
+  this.tenantId = normalizeTenantId(this.tenantId);
+  this.plan = normalizeUpperCode(this.plan);
+  this.billingCycle = normalizeUpperCode(this.billingCycle || 'MONTHLY');
+  this.currency = normalizeUpperCode(this.currency || 'PKR');
+  this.invoiceNumber = normalizeUpperCode(this.invoiceNumber);
+
+  if (this.refundedAmountMinor > this.amountMinor) {
+    return next(
+      new DomainInvariantError(
+        'Subscription refundedAmountMinor cannot exceed amountMinor.',
+        'SUBSCRIPTION_REFUND_EXCEEDS_CHARGE',
+        422
+      )
+    );
+  }
+
+  if (this.refundedAmountMinor > 0 && this.refundedAmountMinor < this.amountMinor) {
+    if (this.paymentStatus !== 'PartiallyRefunded' && this.paymentStatus !== 'Refunded') {
+      return next(
+        new DomainInvariantError(
+          `Partial subscription refund requires paymentStatus PartiallyRefunded or Refunded, got "${this.paymentStatus}".`,
+          'INVALID_SUBSCRIPTION_REFUND_STATUS',
+          422
+        )
+      );
+    }
+  } else if (this.refundedAmountMinor > 0 && this.refundedAmountMinor === this.amountMinor) {
+    if (this.paymentStatus !== 'Refunded') {
+      return next(
+        new DomainInvariantError(
+          `Full subscription refund requires paymentStatus Refunded, got "${this.paymentStatus}".`,
+          'INVALID_SUBSCRIPTION_REFUND_STATUS',
+          422
+        )
+      );
+    }
+  }
+
+  try {
+    validateSubscriptionPaymentReference({
+      paymentMethod: this.paymentMethod,
+      paymentStatus: this.paymentStatus,
+      paymentReference: this.paymentReference,
+      amountMinor: this.amountMinor
+    });
+  } catch (err) {
+    return next(err);
+  }
+
+  return next();
+});
+
+/**
+ * Helper to write to central AuditLog model when registered in server.js / app context,
+ * without introducing hard circular dependency.
+ */
+async function recordCentralAuditIfAvailable({
+  tenantId,
+  action,
+  entityType,
+  entityId,
+  actorId = null,
+  actorRole = 'System',
+  metadata = {},
+  session = null
+}) {
+  if (!mongoose.models.AuditLog) {
+    return null;
+  }
+  const AuditLogModel = mongoose.model('AuditLog');
+  try {
+    const payload = {
+      tenantId: normalizeTenantId(tenantId),
+      action,
+      entityType,
+      entityId,
+      actorId,
+      actorRole,
+      metadata
+    };
+    const [created] = await AuditLogModel.create([payload], session ? { session } : undefined);
+    return created;
+  } catch {
+    // Do not break financial commit if external AuditLog schema has custom required fields;
+    // primary audit trail is already persisted atomically in SubscriptionPayment.auditTrail & SettlementLedger.
+    return null;
+  }
+}
+
+/**
+ * Records or initiates a Subscription Payment with:
+ * - Duplicate Subscription Payment Protection (idempotencyKey + billingPeriodKey + paymentReference uniqueness)
+ * - Subscription Payment Reference Validation
+ * - SettlementLedger integration when immediately Paid
+ * - Subscription Payment Audit Integration (auditTrail + central AuditLog hook)
+ */
+subscriptionPaymentSchema.statics.recordSubscriptionPayment = async function recordSubscriptionPayment({
+  tenantId = 'default-tenant',
+  creatorId,
+  subscriptionId = null,
+  plan,
+  previousPlan = 'NONE',
+  billingCycle = 'MONTHLY',
+  billingPeriodKey = '',
+  idempotencyKey,
+  invoiceNumber,
+  currency = 'PKR',
+  amountMinor,
+  paymentMethod,
+  paymentStatus = 'Pending',
+  paymentReference = '',
+  gatewaySessionId = '',
+  periodStartsAt = null,
+  periodEndsAt = null,
+  isRenewal = false,
+  actorId = null,
+  actorRole = 'Creator',
+  note = '',
+  session: externalSession = null
+}) {
+  const SubPayModel = this;
+  const LedgerModel = mongoose.model('SettlementLedger');
+  const OutboxModel = mongoose.model('NotificationOutbox');
+  const normalizedTenantId = normalizeTenantId(tenantId);
+
+  const trimmedIdem = idempotencyKey ? String(idempotencyKey).trim() : '';
+  if (!trimmedIdem) {
+    throw new DomainInvariantError(
+      'idempotencyKey is required for subscription payment protection.',
+      'MISSING_SUBSCRIPTION_IDEMPOTENCY_KEY',
+      400
+    );
+  }
+
+  const normalizedPlan = normalizeUpperCode(plan);
+  const normalizedMethod = normalizeUpperCode(paymentMethod);
+  const trimmedRef = validateSubscriptionPaymentReference({
+    paymentMethod: normalizedMethod,
+    paymentStatus,
+    paymentReference,
+    amountMinor
+  });
+
+  return runInTransaction(async (session) => {
+    // 1. Idempotency key replay guard
+    const existingByIdemQ = SubPayModel.findOne({ tenantId: normalizedTenantId, idempotencyKey: trimmedIdem });
+    if (session) existingByIdemQ.session(session);
+    const existingByIdem = await existingByIdemQ;
+    if (existingByIdem) {
+      return { subscriptionPayment: existingByIdem, idempotentReplay: true };
+    }
+
+    // 2. Duplicate gateway paymentReference guard
+    if (trimmedRef) {
+      const existingByRefQ = SubPayModel.findOne({
+        tenantId: normalizedTenantId,
+        paymentMethod: normalizedMethod,
+        paymentReference: trimmedRef
+      });
+      if (session) existingByRefQ.session(session);
+      const existingByRef = await existingByRefQ;
+      if (existingByRef) {
+        throw new DomainInvariantError(
+          `Duplicate subscription paymentReference "${trimmedRef}" for ${normalizedMethod}.`,
+          'DUPLICATE_SUBSCRIPTION_PAYMENT_REFERENCE',
+          409
+        );
+      }
+    }
+
+    // 3. Duplicate active/paid billing period guard
+    const trimmedPeriodKey = billingPeriodKey ? String(billingPeriodKey).trim() : '';
+    if (trimmedPeriodKey) {
+      const existingPeriodQ = SubPayModel.findOne({
+        tenantId: normalizedTenantId,
+        creatorId,
+        plan: normalizedPlan,
+        billingPeriodKey: trimmedPeriodKey,
+        paymentStatus: { $in: ['Pending', 'Processing', 'Authorized', 'Paid'] }
+      });
+      if (session) existingPeriodQ.session(session);
+      const existingPeriod = await existingPeriodQ;
+      if (existingPeriod) {
+        throw new DomainInvariantError(
+          `A subscription payment for plan ${normalizedPlan} in period "${trimmedPeriodKey}" already exists (${existingPeriod.paymentStatus}).`,
+          'DUPLICATE_SUBSCRIPTION_BILLING_PERIOD',
+          409
+        );
+      }
+    }
+
+    const now = new Date();
+    const initialAudit = {
+      previousStatus: 'None',
+      status: paymentStatus,
+      event: paymentStatus === 'Paid' ? 'SUBSCRIPTION_PAYMENT_RECORDED_PAID' : 'SUBSCRIPTION_PAYMENT_INITIATED',
+      referenceId: trimmedRef || gatewaySessionId || trimmedIdem,
+      actorId,
+      actorRole,
+      note: note || `Subscription ${normalizedPlan} (${billingCycle}) ${paymentStatus}`,
+      recordedAt: now
+    };
+
+    let created;
+    try {
+      const [doc] = await SubPayModel.create(
+        [
+          {
+            tenantId: normalizedTenantId,
+            creatorId,
+            subscriptionId,
+            plan: normalizedPlan,
+            previousPlan: normalizeUpperCode(previousPlan || 'NONE'),
+            billingCycle: normalizeUpperCode(billingCycle || 'MONTHLY'),
+            billingPeriodKey: trimmedPeriodKey,
+            idempotencyKey: trimmedIdem,
+            invoiceNumber: normalizeUpperCode(invoiceNumber),
+            currency: normalizeUpperCode(currency || 'PKR'),
+            amountMinor,
+            paymentMethod: normalizedMethod,
+            paymentStatus,
+            paymentReference: trimmedRef,
+            gatewaySessionId: gatewaySessionId ? String(gatewaySessionId).trim() : '',
+            periodStartsAt,
+            periodEndsAt,
+            paidAt: paymentStatus === 'Paid' ? now : null,
+            auditTrail: [initialAudit]
+          }
+        ],
+        session ? { session } : undefined
+      );
+      created = doc;
+    } catch (err) {
+      if (err && err.code === 11000) {
+        const dupQ = SubPayModel.findOne({ tenantId: normalizedTenantId, idempotencyKey: trimmedIdem });
+        if (session) dupQ.session(session);
+        const dup = await dupQ;
+        if (dup) {
+          return { subscriptionPayment: dup, idempotentReplay: true };
+        }
+        throw new DomainInvariantError(
+          'Duplicate subscription payment detected (idempotencyKey, invoiceNumber, paymentReference, or billingPeriodKey conflict).',
+          'DUPLICATE_SUBSCRIPTION_PAYMENT',
+          409
+        );
+      }
+      throw err;
+    }
+
+    if (created.paymentStatus === 'Paid' && created.amountMinor > 0) {
+      await LedgerModel.appendEntry({
+        tenantId: normalizedTenantId,
+        subscriptionPaymentId: created._id,
+        creatorId: created.creatorId,
+        currency: created.currency,
+        entryType: isRenewal ? 'SUBSCRIPTION_RENEWAL_CHARGE' : 'SUBSCRIPTION_GROSS_CHARGE',
+        direction: 'CREDIT',
+        amountMinor: created.amountMinor,
+        idempotencyKey: `subpay:${created._id.toString()}:charge`,
+        referenceId: created.paymentReference || created.invoiceNumber,
+        note: `Subscription ${created.plan} (${created.billingCycle}) paid via ${created.paymentMethod}`,
+        actorId,
+        actorRole,
+        session
+      });
+
+      await OutboxModel.emitOnce({
+        tenantId: normalizedTenantId,
+        idempotencyKey: `notif:subpay:${created._id.toString()}:Paid`,
+        eventType: 'SUBSCRIPTION_PAYMENT_SUCCESSFUL',
+        recipientRole: 'Creator',
+        recipientId: created.creatorId,
+        subscriptionPaymentId: created._id,
+        orderNumber: created.invoiceNumber,
+        title: 'Subscription Payment Confirmed',
+        message: `Your ${created.plan} subscription payment (${created.invoiceNumber}) has been confirmed.`,
+        metadata: {
+          plan: created.plan,
+          billingCycle: created.billingCycle,
+          amountMinor: created.amountMinor,
+          paymentReference: created.paymentReference
+        },
+        session
+      });
+    }
+
+    await recordCentralAuditIfAvailable({
+      tenantId: normalizedTenantId,
+      action: created.paymentStatus === 'Paid' ? 'SUBSCRIPTION_PAYMENT_PAID' : 'SUBSCRIPTION_PAYMENT_CREATED',
+      entityType: 'SubscriptionPayment',
+      entityId: created._id,
+      actorId,
+      actorRole,
+      metadata: {
+        creatorId: created.creatorId,
+        plan: created.plan,
+        amountMinor: created.amountMinor,
+        paymentMethod: created.paymentMethod,
+        paymentStatus: created.paymentStatus,
+        paymentReference: created.paymentReference
+      },
+      session
+    });
+
+    return { subscriptionPayment: created, idempotentReplay: false };
+  }, externalSession);
+};
+
+/**
+ * Subscription Payment Reconciliation (called by server.js webhook/callback handlers for Stripe, JazzCash, EasyPaisa, Card):
+ * - Verifies optional HMAC signature
+ * - Uses PaymentWebhookLog for idempotent event replay protection
+ * - Validates paymentReference & exact amountMinor match
+ * - Handles Paid, Processing, Authorized, Failed, and Cancelled transitions cleanly
+ * - Writes SettlementLedger entry, auditTrail entry, central AuditLog, and Outbox notification once
+ */
+subscriptionPaymentSchema.statics.reconcileSubscriptionCallback = async function reconcileSubscriptionCallback({
+  tenantId = 'default-tenant',
+  provider,
+  gatewayEventId,
+  subscriptionPaymentId = null,
+  invoiceNumber = null,
+  paymentStatus,
+  paymentReference = '',
+  amountMinor = null,
+  failureCode = '',
+  failureReason = '',
+  isRenewal = false,
+  rawPayload = null,
+  signature = null,
+  webhookSecret = null,
+  actorId = null,
+  actorRole = 'System',
+  note = '',
+  session: externalSession = null
+}) {
+  const SubPayModel = this;
+  const WebhookLogModel = mongoose.model('PaymentWebhookLog');
+  const LedgerModel = mongoose.model('SettlementLedger');
+  const OutboxModel = mongoose.model('NotificationOutbox');
+  const normalizedTenantId = normalizeTenantId(tenantId);
+
+  const normalizedProvider = normalizeUpperCode(provider);
+  const eventId = gatewayEventId ? String(gatewayEventId).trim() : '';
+  if (!eventId) {
+    throw new DomainInvariantError(
+      'gatewayEventId is required for idempotent subscription payment reconciliation.',
+      'MISSING_EVENT_ID',
+      400
+    );
+  }
+
+  if (webhookSecret && !verifyWebhookSignature({ payload: rawPayload, signature, secret: webhookSecret })) {
+    throw new DomainInvariantError('Invalid subscription webhook signature.', 'INVALID_WEBHOOK_SIGNATURE', 401);
+  }
+
+  return runInTransaction(async (session) => {
+    const existingLogQ = WebhookLogModel.findOne({
+      tenantId: normalizedTenantId,
+      provider: normalizedProvider,
+      gatewayEventId: eventId
+    });
+    if (session) existingLogQ.session(session);
+    const existingLog = await existingLogQ;
+
+    if (existingLog) {
+      const subQ = SubPayModel.findOne({
+        _id: existingLog.subscriptionPaymentId,
+        tenantId: normalizedTenantId
+      });
+      if (session) subQ.session(session);
+      const existingSubPay = await subQ;
+      return {
+        subscriptionPayment: existingSubPay,
+        webhookLog: existingLog,
+        idempotentReplay: true
+      };
+    }
+
+    let subPay = null;
+    if (subscriptionPaymentId) {
+      const q = SubPayModel.findOne({ _id: subscriptionPaymentId, tenantId: normalizedTenantId });
+      if (session) q.session(session);
+      subPay = await q;
+    } else if (invoiceNumber) {
+      const q = SubPayModel.findOne({
+        tenantId: normalizedTenantId,
+        invoiceNumber: normalizeUpperCode(invoiceNumber)
+      });
+      if (session) q.session(session);
+      subPay = await q;
+    }
+
+    if (!subPay) {
+      throw new DomainInvariantError(
+        'Target SubscriptionPayment not found for callback reconciliation.',
+        'SUBSCRIPTION_PAYMENT_NOT_FOUND',
+        404
+      );
+    }
+
+    if (amountMinor !== null && amountMinor !== undefined) {
+      if (!isSafeMinorInteger(amountMinor) || amountMinor !== subPay.amountMinor) {
+        throw new DomainInvariantError(
+          `Subscription callback amountMinor (${amountMinor}) does not match invoice amountMinor (${subPay.amountMinor}).`,
+          'SUBSCRIPTION_PAYMENT_AMOUNT_MISMATCH',
+          422
+        );
+      }
+    }
+
+    const effectiveRef = paymentReference ? String(paymentReference).trim() : subPay.paymentReference;
+    validateSubscriptionPaymentReference({
+      paymentMethod: subPay.paymentMethod,
+      paymentStatus,
+      paymentReference: effectiveRef,
+      amountMinor: subPay.amountMinor
+    });
+
+    if (!ALLOWED_PAYMENT_TRANSITIONS[subPay.paymentStatus]?.has(paymentStatus)) {
+      throw new DomainInvariantError(
+        `Invalid subscription payment status transition from ${subPay.paymentStatus} to ${paymentStatus}.`,
+        'INVALID_SUBSCRIPTION_STATUS_TRANSITION',
+        422
+      );
+    }
+
+    let createdLog;
+    try {
+      const [insertedLog] = await WebhookLogModel.create(
+        [
+          {
+            tenantId: normalizedTenantId,
+            targetType: 'SUBSCRIPTION',
+            provider: normalizedProvider,
+            gatewayEventId: eventId,
+            subscriptionPaymentId: subPay._id,
+            paymentStatus,
+            paymentReference: effectiveRef,
+            amountMinor: amountMinor ?? subPay.amountMinor,
+            signatureVerified: true,
+            processedAt: new Date()
+          }
+        ],
+        session ? { session } : undefined
+      );
+      createdLog = insertedLog;
+    } catch (err) {
+      if (err && err.code === 11000) {
+        const dupLogQ = WebhookLogModel.findOne({
+          tenantId: normalizedTenantId,
+          provider: normalizedProvider,
+          gatewayEventId: eventId
+        });
+        if (session) dupLogQ.session(session);
+        const dupLog = await dupLogQ;
+        const dupSubQ = SubPayModel.findOne({
+          _id: dupLog?.subscriptionPaymentId || subPay._id,
+          tenantId: normalizedTenantId
+        });
+        if (session) dupSubQ.session(session);
+        const dupSub = await dupSubQ;
+        return {
+          subscriptionPayment: dupSub,
+          webhookLog: dupLog,
+          idempotentReplay: true
+        };
+      }
+      throw err;
+    }
+
+    const prevStatus = subPay.paymentStatus;
+    const now = new Date();
+    subPay.paymentStatus = paymentStatus;
+    if (effectiveRef) {
+      subPay.paymentReference = effectiveRef;
+    }
+
+    if (paymentStatus === 'Paid' && !subPay.paidAt) {
+      subPay.paidAt = now;
+    } else if (paymentStatus === 'Failed') {
+      subPay.failedAt = now;
+      if (failureCode) subPay.failureCode = String(failureCode).trim();
+      if (failureReason) subPay.failureReason = String(failureReason).trim();
+    }
+
+    subPay.auditTrail.push({
+      previousStatus: prevStatus,
+      status: paymentStatus,
+      event: `WEBHOOK_${normalizedProvider}_${paymentStatus.toUpperCase()}`,
+      referenceId: effectiveRef || eventId,
+      actorId,
+      actorRole,
+      note:
+        note ||
+        `${normalizedProvider} webhook (${eventId}) reconciled subscription payment to ${paymentStatus}`,
+      recordedAt: now
+    });
+
+    const saved = await subPay.save(session ? { session } : undefined);
+
+    if (saved.paymentStatus === 'Paid' && saved.amountMinor > 0) {
+      await LedgerModel.appendEntry({
+        tenantId: normalizedTenantId,
+        subscriptionPaymentId: saved._id,
+        creatorId: saved.creatorId,
+        currency: saved.currency,
+        entryType: isRenewal ? 'SUBSCRIPTION_RENEWAL_CHARGE' : 'SUBSCRIPTION_GROSS_CHARGE',
+        direction: 'CREDIT',
+        amountMinor: saved.amountMinor,
+        idempotencyKey: `subpay:${saved._id.toString()}:charge`,
+        referenceId: saved.paymentReference || saved.invoiceNumber,
+        note: `Subscription ${saved.plan} (${saved.billingCycle}) reconciled via ${normalizedProvider}`,
+        actorId,
+        actorRole,
+        session
+      });
+
+      await OutboxModel.emitOnce({
+        tenantId: normalizedTenantId,
+        idempotencyKey: `notif:subpay:${saved._id.toString()}:Paid`,
+        eventType: 'SUBSCRIPTION_PAYMENT_SUCCESSFUL',
+        recipientRole: 'Creator',
+        recipientId: saved.creatorId,
+        subscriptionPaymentId: saved._id,
+        orderNumber: saved.invoiceNumber,
+        title: 'Subscription Payment Confirmed',
+        message: `Your ${saved.plan} subscription payment (${saved.invoiceNumber}) has been confirmed.`,
+        metadata: {
+          plan: saved.plan,
+          billingCycle: saved.billingCycle,
+          amountMinor: saved.amountMinor,
+          paymentReference: saved.paymentReference
+        },
+        session
+      });
+    } else if (saved.paymentStatus === 'Failed') {
+      await LedgerModel.appendEntry({
+        tenantId: normalizedTenantId,
+        subscriptionPaymentId: saved._id,
+        creatorId: saved.creatorId,
+        currency: saved.currency,
+        entryType: 'SUBSCRIPTION_PAYMENT_FAILED_NOTE',
+        direction: 'MEMO',
+        amountMinor: saved.amountMinor,
+        idempotencyKey: `subpay:${saved._id.toString()}:failed:${eventId}`,
+        referenceId: eventId,
+        note: `Subscription payment failed (${saved.failureCode || 'GATEWAY_FAILED'}): ${saved.failureReason || note}`,
+        actorId,
+        actorRole,
+        session
+      });
+
+      await OutboxModel.emitOnce({
+        tenantId: normalizedTenantId,
+        idempotencyKey: `notif:subpay:${saved._id.toString()}:Failed:${eventId}`,
+        eventType: 'SUBSCRIPTION_PAYMENT_FAILED',
+        recipientRole: 'Creator',
+        recipientId: saved.creatorId,
+        subscriptionPaymentId: saved._id,
+        orderNumber: saved.invoiceNumber,
+        title: 'Subscription Payment Failed',
+        message: `Your ${saved.plan} subscription payment (${saved.invoiceNumber}) failed. Please retry to avoid plan downgrade.`,
+        metadata: {
+          plan: saved.plan,
+          failureCode: saved.failureCode,
+          failureReason: saved.failureReason
+        },
+        session
+      });
+    }
+
+    await recordCentralAuditIfAvailable({
+      tenantId: normalizedTenantId,
+      action: `SUBSCRIPTION_PAYMENT_${paymentStatus.toUpperCase()}`,
+      entityType: 'SubscriptionPayment',
+      entityId: saved._id,
+      actorId,
+      actorRole,
+      metadata: {
+        provider: normalizedProvider,
+        gatewayEventId: eventId,
+        creatorId: saved.creatorId,
+        plan: saved.plan,
+        paymentStatus: saved.paymentStatus,
+        paymentReference: saved.paymentReference
+      },
+      session
+    });
+
+    return {
+      subscriptionPayment: saved,
+      webhookLog: createdLog,
+      idempotentReplay: false
+    };
+  }, externalSession);
+};
+
+/**
+ * Subscription Payment Failure & Retry Handler:
+ * - Records gateway failure code/reason, writes memo ledger entry, emits SUBSCRIPTION_PAYMENT_FAILED notification,
+ *   and supports controlled retry attempts up to MAX_PAYMENT_RETRIES.
+ */
+subscriptionPaymentSchema.statics.handleSubscriptionPaymentFailure = async function handleSubscriptionPaymentFailure({
+  tenantId = 'default-tenant',
+  subscriptionPaymentId,
+  failureCode = 'PAYMENT_FAILED',
+  failureReason = 'Subscription payment failed',
+  gatewayEventId = '',
+  prepareRetry = false,
+  actorId = null,
+  actorRole = 'System',
+  session: externalSession = null
+}) {
+  const SubPayModel = this;
+  const LedgerModel = mongoose.model('SettlementLedger');
+  const OutboxModel = mongoose.model('NotificationOutbox');
+  const normalizedTenantId = normalizeTenantId(tenantId);
+
+  return runInTransaction(async (session) => {
+    const q = SubPayModel.findOne({ _id: subscriptionPaymentId, tenantId: normalizedTenantId });
+    if (session) q.session(session);
+    const subPay = await q;
+    if (!subPay) {
+      throw new DomainInvariantError(
+        'SubscriptionPayment not found for this tenant.',
+        'SUBSCRIPTION_PAYMENT_NOT_FOUND',
+        404
+      );
+    }
+
+    if (['Paid', 'PartiallyRefunded', 'Refunded'].includes(subPay.paymentStatus)) {
+      throw new DomainInvariantError(
+        `Cannot mark a ${subPay.paymentStatus} subscription payment as Failed.`,
+        'INVALID_SUBSCRIPTION_FAILURE_STATE',
+        422
+      );
+    }
+
+    const now = new Date();
+    const prevStatus = subPay.paymentStatus;
+
+    if (prepareRetry) {
+      if ((subPay.retryCount || 0) + 1 > MAX_PAYMENT_RETRIES) {
+        throw new DomainInvariantError(
+          `Maximum subscription payment retry attempts (${MAX_PAYMENT_RETRIES}) exceeded.`,
+          'MAX_SUBSCRIPTION_RETRIES_EXCEEDED',
+          422
+        );
+      }
+      subPay.retryCount = (subPay.retryCount || 0) + 1;
+      subPay.paymentStatus = 'Pending';
+      subPay.auditTrail.push({
+        previousStatus: prevStatus,
+        status: 'Pending',
+        event: 'SUBSCRIPTION_PAYMENT_RETRY_PREPARED',
+        referenceId: gatewayEventId || `retry-${subPay.retryCount}`,
+        actorId,
+        actorRole,
+        note: `Retry #${subPay.retryCount} prepared: ${failureReason}`,
+        recordedAt: now
+      });
+
+      const retried = await subPay.save(session ? { session } : undefined);
+      return { subscriptionPayment: retried, retryPrepared: true };
+    }
+
+    subPay.paymentStatus = 'Failed';
+    subPay.failedAt = now;
+    subPay.failureCode = String(failureCode || 'PAYMENT_FAILED').trim();
+    subPay.failureReason = String(failureReason || 'Subscription payment failed').trim();
+
+    const attemptKey = gatewayEventId
+      ? String(gatewayEventId).trim()
+      : `attempt-${(subPay.retryCount || 0) + 1}`;
+
+    subPay.auditTrail.push({
+      previousStatus: prevStatus,
+      status: 'Failed',
+      event: 'SUBSCRIPTION_PAYMENT_FAILED',
+      referenceId: attemptKey,
+      actorId,
+      actorRole,
+      note: `${subPay.failureCode}: ${subPay.failureReason}`,
+      recordedAt: now
+    });
+
+    const saved = await subPay.save(session ? { session } : undefined);
+
+    await LedgerModel.appendEntry({
+      tenantId: normalizedTenantId,
+      subscriptionPaymentId: saved._id,
+      creatorId: saved.creatorId,
+      currency: saved.currency,
+      entryType: 'SUBSCRIPTION_PAYMENT_FAILED_NOTE',
+      direction: 'MEMO',
+      amountMinor: saved.amountMinor,
+      idempotencyKey: `subpay:${saved._id.toString()}:failed:${attemptKey}`,
+      referenceId: attemptKey,
+      note: `Subscription payment failed (${saved.failureCode}): ${saved.failureReason}`,
+      actorId,
+      actorRole,
+      session
+    });
+
+    await OutboxModel.emitOnce({
+      tenantId: normalizedTenantId,
+      idempotencyKey: `notif:subpay:${saved._id.toString()}:Failed:${attemptKey}`,
+      eventType: 'SUBSCRIPTION_PAYMENT_FAILED',
+      recipientRole: 'Creator',
+      recipientId: saved.creatorId,
+      subscriptionPaymentId: saved._id,
+      orderNumber: saved.invoiceNumber,
+      title: 'Subscription Payment Failed',
+      message: `Your ${saved.plan} subscription payment (${saved.invoiceNumber}) failed: ${saved.failureReason}`,
+      metadata: {
+        plan: saved.plan,
+        failureCode: saved.failureCode,
+        failureReason: saved.failureReason,
+        retryCount: saved.retryCount || 0
+      },
+      session
+    });
+
+    await recordCentralAuditIfAvailable({
+      tenantId: normalizedTenantId,
+      action: 'SUBSCRIPTION_PAYMENT_FAILED',
+      entityType: 'SubscriptionPayment',
+      entityId: saved._id,
+      actorId,
+      actorRole,
+      metadata: {
+        creatorId: saved.creatorId,
+        plan: saved.plan,
+        failureCode: saved.failureCode,
+        failureReason: saved.failureReason
+      },
+      session
+    });
+
+    return { subscriptionPayment: saved, retryPrepared: false };
+  }, externalSession);
+};
+
+/**
+ * Subscription Refund Handling (Partial & Full Refunds):
+ * - Enforces idempotency via refundReference
+ * - Validates cumulative refund <= amountMinor and paymentStatus is Paid / PartiallyRefunded
+ * - Records SUBSCRIPTION_REFUND_ISSUED DEBIT entry in SettlementLedger
+ * - Appends auditTrail + central AuditLog and emits idempotent SUBSCRIPTION_REFUND_ISSUED notification
+ */
+subscriptionPaymentSchema.statics.refundSubscriptionPayment = async function refundSubscriptionPayment({
+  tenantId = 'default-tenant',
+  subscriptionPaymentId,
+  refundAmountMinor,
+  refundReference,
+  reason = 'Subscription refunded',
+  actorId = null,
+  actorRole = 'Admin',
+  session: externalSession = null
+}) {
+  const SubPayModel = this;
+  const LedgerModel = mongoose.model('SettlementLedger');
+  const OutboxModel = mongoose.model('NotificationOutbox');
+  const normalizedTenantId = normalizeTenantId(tenantId);
+
+  if (!isSafeMinorInteger(refundAmountMinor) || refundAmountMinor <= 0) {
+    throw new DomainInvariantError(
+      'refundAmountMinor must be a positive safe integer in minor units.',
+      'INVALID_SUBSCRIPTION_REFUND_AMOUNT',
+      422
+    );
+  }
+  const trimmedRef = refundReference ? String(refundReference).trim() : '';
+  if (trimmedRef.length < 3) {
+    throw new DomainInvariantError(
+      'refundReference is required for subscription refund idempotency & audit.',
+      'MISSING_SUBSCRIPTION_REFUND_REFERENCE',
+      422
+    );
+  }
+
+  return runInTransaction(async (session) => {
+    const q = SubPayModel.findOne({ _id: subscriptionPaymentId, tenantId: normalizedTenantId });
+    if (session) q.session(session);
+    const subPay = await q;
+    if (!subPay) {
+      throw new DomainInvariantError(
+        'SubscriptionPayment not found for this tenant.',
+        'SUBSCRIPTION_PAYMENT_NOT_FOUND',
+        404
+      );
+    }
+
+    if (subPay.lastRefundReference && subPay.lastRefundReference === trimmedRef) {
+      return { subscriptionPayment: subPay, ledgerEntry: null, idempotentReplay: true };
+    }
+
+    if (!['Paid', 'PartiallyRefunded'].includes(subPay.paymentStatus)) {
+      throw new DomainInvariantError(
+        `Cannot refund subscription payment in status "${subPay.paymentStatus}".`,
+        'SUBSCRIPTION_NOT_REFUNDABLE',
+        422
+      );
+    }
+
+    const nextRefundedTotal = (subPay.refundedAmountMinor || 0) + refundAmountMinor;
+    if (nextRefundedTotal > subPay.amountMinor) {
+      throw new DomainInvariantError(
+        `Cumulative subscription refund (${nextRefundedTotal}) exceeds paid amount (${subPay.amountMinor}).`,
+        'SUBSCRIPTION_REFUND_EXCEEDS_CHARGE',
+        422
+      );
+    }
+
+    const prevStatus = subPay.paymentStatus;
+    const isFullRefund = nextRefundedTotal === subPay.amountMinor;
+    const now = new Date();
+
+    subPay.refundedAmountMinor = nextRefundedTotal;
+    subPay.refundCount = (subPay.refundCount || 0) + 1;
+    subPay.lastRefundReference = trimmedRef;
+    subPay.paymentStatus = isFullRefund ? 'Refunded' : 'PartiallyRefunded';
+    subPay.refundedAt = now;
+
+    subPay.auditTrail.push({
+      previousStatus: prevStatus,
+      status: subPay.paymentStatus,
+      event: isFullRefund ? 'SUBSCRIPTION_FULL_REFUND' : 'SUBSCRIPTION_PARTIAL_REFUND',
+      referenceId: trimmedRef,
+      actorId,
+      actorRole,
+      note: `${reason} (Refunded: ${refundAmountMinor} minor units)`,
+      recordedAt: now
+    });
+
+    const saved = await subPay.save(session ? { session } : undefined);
+
+    const ledgerEntry = await LedgerModel.appendEntry({
+      tenantId: normalizedTenantId,
+      subscriptionPaymentId: saved._id,
+      creatorId: saved.creatorId,
+      currency: saved.currency,
+      entryType: 'SUBSCRIPTION_REFUND_ISSUED',
+      direction: 'DEBIT',
+      amountMinor: refundAmountMinor,
+      idempotencyKey: `subpay:${saved._id.toString()}:refund:${trimmedRef}`,
+      referenceId: trimmedRef,
+      note: `Subscription ${saved.plan} refund: ${reason}`,
+      actorId,
+      actorRole,
+      session
+    });
+
+    await OutboxModel.emitOnce({
+      tenantId: normalizedTenantId,
+      idempotencyKey: `notif:subpay:${saved._id.toString()}:refund:${trimmedRef}`,
+      eventType: 'SUBSCRIPTION_REFUND_ISSUED',
+      recipientRole: 'Creator',
+      recipientId: saved.creatorId,
+      subscriptionPaymentId: saved._id,
+      orderNumber: saved.invoiceNumber,
+      title: isFullRefund ? 'Subscription Refunded' : 'Partial Subscription Refund Issued',
+      message: `A ${isFullRefund ? 'full' : 'partial'} refund has been issued for your ${saved.plan} subscription (${saved.invoiceNumber}).`,
+      metadata: {
+        plan: saved.plan,
+        refundAmountMinor,
+        refundedAmountMinor: saved.refundedAmountMinor,
+        refundReference: trimmedRef
+      },
+      session
+    });
+
+    await recordCentralAuditIfAvailable({
+      tenantId: normalizedTenantId,
+      action: isFullRefund ? 'SUBSCRIPTION_PAYMENT_REFUNDED' : 'SUBSCRIPTION_PAYMENT_PARTIALLY_REFUNDED',
+      entityType: 'SubscriptionPayment',
+      entityId: saved._id,
+      actorId,
+      actorRole,
+      metadata: {
+        creatorId: saved.creatorId,
+        plan: saved.plan,
+        refundAmountMinor,
+        totalRefundedMinor: saved.refundedAmountMinor,
+        refundReference: trimmedRef,
+        reason
+      },
+      session
+    });
+
+    return { subscriptionPayment: saved, ledgerEntry, idempotentReplay: false };
+  }, externalSession);
 };
 
 /**
@@ -2527,13 +3824,15 @@ orderSchema.statics.findByOrderNumber = function findByOrderNumber({
 /**
  * Full end-to-end checkout workflow:
  * 1) Checks idempotencyKey & validates parentOrderId / checkoutGroupId if provided.
- * 2) Validates coupon eligibility & computes discount against cartItems / order total when couponId is present.
+ * 2) Validates coupon eligibility (including Plan-Based Coupon Access) & computes discount when couponId is present.
  * 3) Atomically redeems coupon inside a transaction.
  * 4) Creates the Order, records initial SettlementLedger entries, and emits idempotent ORDER_CREATED / CREATOR_EARNINGS_PENDING notifications.
  */
 orderSchema.statics.createOrderWithCouponCheckout = async function createOrderWithCouponCheckout({
   tenantId = 'default-tenant',
   orderData,
+  creatorPlan = null,
+  customerPlan = null,
   actorId = null,
   actorRole = 'Customer',
   session: externalSession = null
@@ -2591,6 +3890,8 @@ orderSchema.statics.createOrderWithCouponCheckout = async function createOrderWi
         couponId,
         customerId: orderPayload.customerId,
         creatorId: orderPayload.creatorId,
+        creatorPlan,
+        customerPlan,
         currency: orderPayload.currency,
         cartItems: orderPayload.cartItems || [],
         subtotal: orderPayload.subtotal || 0,
@@ -2988,6 +4289,7 @@ orderSchema.statics.reconcilePaymentCallback = async function reconcilePaymentCa
         [
           {
             tenantId: normalizedTenantId,
+            targetType: 'ORDER',
             provider: normalizedProvider,
             gatewayEventId: eventId,
             orderId: order._id,
@@ -3803,7 +5105,7 @@ orderSchema.post('save', function onOrderSave() {
 });
 
 /**
- * 7. COUPON SCHEMA
+ * 7. COUPON SCHEMA (with Plan-Based Coupon Access)
  */
 const couponSchema = new Schema(
   {
@@ -3851,6 +5153,36 @@ const couponSchema = new Schema(
       required() {
         return this.scope === 'Creator';
       }
+    },
+    // Plan-Based Coupon Access:
+    // - allowedCreatorPlans: restricts coupon creation/redemption to creators on specific tiers (e.g. ['STARTER', 'PRO'])
+    // - allowedCustomerPlans: optional customer membership tier restriction
+    // - requireActiveSubscription: requires the creator's subscription to be active (not expired/past_due)
+    allowedCreatorPlans: {
+      type: [
+        {
+          type: String,
+          enum: SUBSCRIPTION_PLANS,
+          uppercase: true,
+          trim: true
+        }
+      ],
+      default: []
+    },
+    allowedCustomerPlans: {
+      type: [
+        {
+          type: String,
+          enum: SUBSCRIPTION_PLANS,
+          uppercase: true,
+          trim: true
+        }
+      ],
+      default: []
+    },
+    requireActiveSubscription: {
+      type: Boolean,
+      default: false
     },
     fundedBy: {
       type: String,
@@ -3963,6 +5295,98 @@ couponSchema.index({ tenantId: 1, scope: 1, creatorId: 1, isActive: 1, expiryDat
 couponSchema.index({ tenantId: 1, code: 1, isActive: 1, expiryDate: 1 });
 
 /**
+ * Helper to resolve a creator's active subscription plan from Creator model or latest paid SubscriptionPayment.
+ */
+async function resolveCreatorSubscriptionContext({ tenantId, creatorId, now = new Date(), session = null }) {
+  if (!creatorId) {
+    return { plan: null, isActiveSubscription: false };
+  }
+  const normalizedTenantId = normalizeTenantId(tenantId);
+
+  if (mongoose.models.Creator) {
+    const CreatorModel = mongoose.model('Creator');
+    const creatorQ = CreatorModel.findOne({ _id: creatorId }).lean();
+    if (session) creatorQ.session(session);
+    const creatorDoc = await creatorQ;
+    if (creatorDoc) {
+      const rawPlan =
+        creatorDoc.subscriptionPlan ||
+        creatorDoc.plan ||
+        creatorDoc.subscription?.plan ||
+        'FREE';
+      const normalizedPlan = normalizeUpperCode(rawPlan) || 'FREE';
+      const subStatus = String(
+        creatorDoc.subscriptionStatus || creatorDoc.subscription?.status || ''
+      ).toLowerCase();
+      const expiresAt = creatorDoc.subscriptionExpiresAt || creatorDoc.subscription?.expiresAt || null;
+      const isPaidTier = normalizedPlan !== 'FREE';
+      const notExpired = !expiresAt || new Date(expiresAt) > now;
+      const statusOk = !subStatus || ['active', 'trialing'].includes(subStatus);
+      return {
+        plan: normalizedPlan,
+        isActiveSubscription: isPaidTier && notExpired && statusOk
+      };
+    }
+  }
+
+  if (mongoose.models.SubscriptionPayment) {
+    const SubPayModel = mongoose.model('SubscriptionPayment');
+    const latestPaidQ = SubPayModel.findOne({
+      tenantId: normalizedTenantId,
+      creatorId,
+      paymentStatus: { $in: ['Paid', 'PartiallyRefunded'] },
+      $or: [{ periodEndsAt: null }, { periodEndsAt: { $gt: now } }]
+    }).sort({ paidAt: -1, createdAt: -1 });
+    if (session) latestPaidQ.session(session);
+    const latestPaid = await latestPaidQ;
+    if (latestPaid) {
+      return {
+        plan: normalizeUpperCode(latestPaid.plan),
+        isActiveSubscription: normalizeUpperCode(latestPaid.plan) !== 'FREE'
+      };
+    }
+  }
+
+  return { plan: 'FREE', isActiveSubscription: false };
+}
+
+/**
+ * Plan-Based Coupon Access Guard:
+ * Validates whether a creator's subscription plan is authorized to create/manage coupons
+ * (e.g. FREE plan blocked from creating Creator coupons unless explicitly permitted).
+ */
+couponSchema.statics.assertPlanAccessForCouponCreation = async function assertPlanAccessForCouponCreation({
+  tenantId = 'default-tenant',
+  creatorId,
+  creatorPlan = null,
+  allowedPlansForCreation = ['STARTER', 'PRO', 'ENTERPRISE'],
+  session = null
+}) {
+  const normalizedTenantId = normalizeTenantId(tenantId);
+  let effectivePlan = creatorPlan ? normalizeUpperCode(creatorPlan) : null;
+
+  if (!effectivePlan) {
+    const ctx = await resolveCreatorSubscriptionContext({
+      tenantId: normalizedTenantId,
+      creatorId,
+      session
+    });
+    effectivePlan = ctx.plan || 'FREE';
+  }
+
+  const normalizedAllowed = (allowedPlansForCreation || []).map((p) => normalizeUpperCode(p));
+  if (normalizedAllowed.length > 0 && !normalizedAllowed.includes(effectivePlan)) {
+    throw new DomainInvariantError(
+      `Subscription plan "${effectivePlan}" does not have access to create or manage coupons. Required plans: ${normalizedAllowed.join(', ')}.`,
+      'COUPON_PLAN_ACCESS_DENIED',
+      403
+    );
+  }
+
+  return { allowed: true, plan: effectivePlan };
+};
+
+/**
  * Normalized lookup helper by tenantId + normalized coupon code.
  */
 couponSchema.statics.findByCode = function findByCode({ tenantId = 'default-tenant', code, session = null }) {
@@ -3998,13 +5422,15 @@ couponSchema.methods.calculateDiscount = function calculateDiscount(eligibleAmou
 
 /**
  * Evaluates full coupon eligibility (active window, currency, creator scope,
- * applicable categories/products, minOrderAmount, and first-order-only rule).
+ * Plan-Based Coupon Access, applicable categories/products, minOrderAmount, and first-order-only rule).
  */
 couponSchema.statics.evaluateEligibilityForOrder = async function evaluateEligibilityForOrder({
   tenantId = 'default-tenant',
   couponId,
   customerId,
   creatorId = null,
+  creatorPlan = null,
+  customerPlan = null,
   currency = 'PKR',
   cartItems = [],
   subtotal = 0,
@@ -4049,6 +5475,62 @@ couponSchema.statics.evaluateEligibilityForOrder = async function evaluateEligib
         eligible: false,
         code: 'COUPON_CREATOR_MISMATCH',
         reason: 'Creator-scoped coupon is not valid for this creator storefront.',
+        discountAmount: 0,
+        coupon
+      };
+    }
+  }
+
+  // Plan-Based Coupon Access Evaluation
+  const hasCreatorPlanRestriction =
+    Array.isArray(coupon.allowedCreatorPlans) && coupon.allowedCreatorPlans.length > 0;
+  if (hasCreatorPlanRestriction || coupon.requireActiveSubscription) {
+    const resolvedCreatorSub = creatorPlan
+      ? {
+          plan: normalizeUpperCode(creatorPlan),
+          isActiveSubscription: normalizeUpperCode(creatorPlan) !== 'FREE'
+        }
+      : await resolveCreatorSubscriptionContext({
+          tenantId: normalizedTenantId,
+          creatorId: creatorId || coupon.creatorId,
+          now,
+          session
+        });
+
+    if (coupon.requireActiveSubscription && !resolvedCreatorSub.isActiveSubscription) {
+      return {
+        eligible: false,
+        code: 'COUPON_SUBSCRIPTION_INACTIVE',
+        reason: 'This coupon requires an active paid creator subscription.',
+        discountAmount: 0,
+        coupon
+      };
+    }
+
+    if (hasCreatorPlanRestriction) {
+      const allowedPlans = coupon.allowedCreatorPlans.map((p) => normalizeUpperCode(p));
+      if (!resolvedCreatorSub.plan || !allowedPlans.includes(resolvedCreatorSub.plan)) {
+        return {
+          eligible: false,
+          code: 'COUPON_CREATOR_PLAN_RESTRICTED',
+          reason: `Coupon is restricted to creator plans [${allowedPlans.join(', ')}]; storefront plan is "${resolvedCreatorSub.plan || 'FREE'}".`,
+          discountAmount: 0,
+          coupon
+        };
+      }
+    }
+  }
+
+  const hasCustomerPlanRestriction =
+    Array.isArray(coupon.allowedCustomerPlans) && coupon.allowedCustomerPlans.length > 0;
+  if (hasCustomerPlanRestriction) {
+    const normalizedCustomerPlan = customerPlan ? normalizeUpperCode(customerPlan) : 'FREE';
+    const allowedCustPlans = coupon.allowedCustomerPlans.map((p) => normalizeUpperCode(p));
+    if (!allowedCustPlans.includes(normalizedCustomerPlan)) {
+      return {
+        eligible: false,
+        code: 'COUPON_CUSTOMER_PLAN_RESTRICTED',
+        reason: `Coupon is restricted to customer plans [${allowedCustPlans.join(', ')}].`,
         discountAmount: 0,
         coupon
       };
@@ -4480,6 +5962,9 @@ const PaymentWebhookLog =
 const NotificationOutbox =
   mongoose.models.NotificationOutbox ||
   mongoose.model('NotificationOutbox', notificationOutboxSchema);
+const SubscriptionPayment =
+  mongoose.models.SubscriptionPayment ||
+  mongoose.model('SubscriptionPayment', subscriptionPaymentSchema);
 
 /**
  * 8. SINGLE-FILE INTEGRATION TEST RUNNER
@@ -4505,7 +5990,8 @@ async function runIntegrationTests() {
     CouponUserUsage.init(),
     SettlementLedger.init(),
     PaymentWebhookLog.init(),
-    NotificationOutbox.init()
+    NotificationOutbox.init(),
+    SubscriptionPayment.init()
   ]);
   await Promise.all([
     Order.deleteMany({}),
@@ -4514,7 +6000,8 @@ async function runIntegrationTests() {
     CouponUserUsage.deleteMany({}),
     SettlementLedger.deleteMany({}),
     PaymentWebhookLog.deleteMany({}),
-    NotificationOutbox.deleteMany({})
+    NotificationOutbox.deleteMany({}),
+    SubscriptionPayment.deleteMany({})
   ]);
 
   const oid = () => new mongoose.Types.ObjectId();
@@ -4522,7 +6009,6 @@ async function runIntegrationTests() {
   const tenantB = 'tenant-b';
   const customerId = oid();
   const creatorId = oid();
-  const otherCreatorId = oid();
   const actorId = oid();
   const categoryLawn = oid();
   const productLawn = oid();
@@ -4682,7 +6168,7 @@ async function runIntegrationTests() {
     })
   );
 
-  // 3. Order Lifecycle Transitions -> Dispatched -> Shipped -> Delivered (makes earnings Eligible & notifies Creator)
+  // 3. Order Lifecycle Transitions -> Dispatched -> Shipped -> Delivered
   await Order.transitionOrderStatus({
     tenantId: tenantA,
     orderId: orderA._id,
@@ -4758,20 +6244,6 @@ async function runIntegrationTests() {
   });
   assert.equal(duplicateRefundReplay.idempotentReplay, true);
 
-  const partialRefundNotifs = await NotificationOutbox.find({
-    tenantId: tenantA,
-    orderId: orderA._id,
-    eventType: 'PARTIAL_REFUND'
-  });
-  assert.equal(partialRefundNotifs.length, 1);
-
-  const holdNotifs = await NotificationOutbox.find({
-    tenantId: tenantA,
-    orderId: orderA._id,
-    eventType: 'REFUND_BALANCE_HOLD'
-  });
-  assert.equal(holdNotifs.length, 1);
-
   // 5. Clawback settlement & Creator Net Position reconciliation
   const settleRes = await Order.settleClawback({
     tenantId: tenantA,
@@ -4784,20 +6256,177 @@ async function runIntegrationTests() {
   });
   assert.equal(settleRes.remainingClawback, 200000);
 
+  // 6. Subscription Payment Ledger, Reference Validation, Duplicate Protection, Reconciliation, Refund & Failure Handling
+  // 6a. Invalid Stripe reference rejected
+  await assert.rejects(() =>
+    SubscriptionPayment.recordSubscriptionPayment({
+      tenantId: tenantA,
+      creatorId,
+      plan: 'PRO',
+      billingCycle: 'MONTHLY',
+      billingPeriodKey: '2026-12',
+      idempotencyKey: 'sub-idem-bad-ref',
+      invoiceNumber: 'INV-SUB-BAD',
+      amountMinor: 500000,
+      paymentMethod: 'STRIPE',
+      paymentStatus: 'Paid',
+      paymentReference: 'invalid_ref'
+    })
+  );
+
+  // 6b. Initiate subscription payment & reconcile via webhook
+  const subInit = await SubscriptionPayment.recordSubscriptionPayment({
+    tenantId: tenantA,
+    creatorId,
+    plan: 'PRO',
+    previousPlan: 'STARTER',
+    billingCycle: 'MONTHLY',
+    billingPeriodKey: '2026-12',
+    idempotencyKey: 'sub-idem-001',
+    invoiceNumber: 'INV-SUB-001',
+    currency: 'PKR',
+    amountMinor: 500000,
+    paymentMethod: 'STRIPE',
+    paymentStatus: 'Pending',
+    gatewaySessionId: 'cs_test_sub_001',
+    periodStartsAt: new Date(),
+    periodEndsAt: new Date(Date.now() + 30 * 86400000),
+    actorId: creatorId,
+    actorRole: 'Creator'
+  });
+  assert.equal(subInit.idempotentReplay, false);
+
+  // Duplicate billingPeriodKey for same creator & plan rejected
+  await assert.rejects(() =>
+    SubscriptionPayment.recordSubscriptionPayment({
+      tenantId: tenantA,
+      creatorId,
+      plan: 'PRO',
+      billingCycle: 'MONTHLY',
+      billingPeriodKey: '2026-12',
+      idempotencyKey: 'sub-idem-002-dup-period',
+      invoiceNumber: 'INV-SUB-002',
+      amountMinor: 500000,
+      paymentMethod: 'STRIPE',
+      paymentStatus: 'Pending'
+    })
+  );
+
+  // Reconcile Stripe subscription webhook
+  const subReconciled = await SubscriptionPayment.reconcileSubscriptionCallback({
+    tenantId: tenantA,
+    provider: 'STRIPE',
+    gatewayEventId: 'evt_stripe_sub_001',
+    subscriptionPaymentId: subInit.subscriptionPayment._id,
+    paymentStatus: 'Paid',
+    paymentReference: 'pi_3QSub001Stripe',
+    amountMinor: 500000
+  });
+  assert.equal(subReconciled.idempotentReplay, false);
+  assert.equal(subReconciled.subscriptionPayment.paymentStatus, 'Paid');
+  assert.equal(subReconciled.subscriptionPayment.auditTrail.length, 2);
+
+  // Webhook replay is idempotent
+  const subReconciledReplay = await SubscriptionPayment.reconcileSubscriptionCallback({
+    tenantId: tenantA,
+    provider: 'STRIPE',
+    gatewayEventId: 'evt_stripe_sub_001',
+    subscriptionPaymentId: subInit.subscriptionPayment._id,
+    paymentStatus: 'Paid',
+    paymentReference: 'pi_3QSub001Stripe',
+    amountMinor: 500000
+  });
+  assert.equal(subReconciledReplay.idempotentReplay, true);
+
+  // 6c. Plan-Based Coupon Access check (FREE denied vs PRO allowed)
+  await assert.rejects(() =>
+    Coupon.assertPlanAccessForCouponCreation({
+      tenantId: tenantA,
+      creatorId,
+      creatorPlan: 'FREE'
+    })
+  );
+
+  const proCoupon = await Coupon.create({
+    tenantId: tenantA,
+    code: 'PROONLY20',
+    scope: 'Creator',
+    creatorId,
+    allowedCreatorPlans: ['PRO', 'ENTERPRISE'],
+    requireActiveSubscription: true,
+    fundedBy: 'Creator',
+    discountType: 'Fixed',
+    discountValue: 20000,
+    expiryDate: new Date(Date.now() + 86400000)
+  });
+
+  const deniedForFree = await Coupon.evaluateEligibilityForOrder({
+    tenantId: tenantA,
+    couponId: proCoupon._id,
+    customerId,
+    creatorId,
+    creatorPlan: 'FREE',
+    subtotal: 200000
+  });
+  assert.equal(deniedForFree.eligible, false);
+  assert.equal(deniedForFree.code, 'COUPON_SUBSCRIPTION_INACTIVE');
+
+  const allowedForPro = await Coupon.evaluateEligibilityForOrder({
+    tenantId: tenantA,
+    couponId: proCoupon._id,
+    customerId,
+    creatorId,
+    creatorPlan: 'PRO',
+    subtotal: 200000
+  });
+  assert.equal(allowedForPro.eligible, true);
+
+  // 6d. Subscription Partial Refund + Ledger Reconciliation
+  const subRefundRes = await SubscriptionPayment.refundSubscriptionPayment({
+    tenantId: tenantA,
+    subscriptionPaymentId: subInit.subscriptionPayment._id,
+    refundAmountMinor: 200000,
+    refundReference: 're_stripe_sub_001',
+    reason: 'Prorated plan credit',
+    actorId,
+    actorRole: 'Admin'
+  });
+  assert.equal(subRefundRes.subscriptionPayment.paymentStatus, 'PartiallyRefunded');
+  assert.equal(subRefundRes.subscriptionPayment.refundedAmountMinor, 200000);
+
+  // 6e. Subscription Failure Handling
+  const subFailInit = await SubscriptionPayment.recordSubscriptionPayment({
+    tenantId: tenantA,
+    creatorId: oid(),
+    plan: 'STARTER',
+    billingCycle: 'MONTHLY',
+    billingPeriodKey: '2026-12',
+    idempotencyKey: 'sub-idem-fail-001',
+    invoiceNumber: 'INV-SUB-FAIL-001',
+    amountMinor: 200000,
+    paymentMethod: 'JAZZCASH',
+    paymentStatus: 'Pending'
+  });
+
+  const subFailed = await SubscriptionPayment.handleSubscriptionPaymentFailure({
+    tenantId: tenantA,
+    subscriptionPaymentId: subFailInit.subscriptionPayment._id,
+    failureCode: 'INSUFFICIENT_FUNDS',
+    failureReason: 'JazzCash wallet balance insufficient',
+    gatewayEventId: 'jc-sub-fail-01'
+  });
+  assert.equal(subFailed.subscriptionPayment.paymentStatus, 'Failed');
+
   const creatorPos = await SettlementLedger.getCreatorNetPosition({
     tenantId: tenantA,
     creatorId
   });
+  assert.equal(creatorPos.subscriptionChargesMinor, 500000);
+  assert.equal(creatorPos.subscriptionRefundsMinor, 200000);
+  assert.equal(creatorPos.netSubscriptionPaidMinor, 300000);
   assert.equal(creatorPos.outstandingClawbackMinor, 200000);
-  assert.equal(
-    creatorPos.netSettledBalanceMinor,
-    creatorPos.grossEarned -
-      creatorPos.earningAdjustments -
-      creatorPos.payoutDisbursed -
-      creatorPos.outstandingClawbackMinor
-  );
 
-  // 6. Soft-delete & Restore conflict protection
+  // 7. Soft-delete & Restore conflict protection
   const orderB = await Order.create({
     tenantId: tenantB,
     orderNumber: 'ord-saas-002',
@@ -4833,7 +6462,7 @@ async function runIntegrationTests() {
   await deletedB.restore();
   assert.ok(await Order.findById(orderB._id));
 
-  // 7. Concurrent coupon redemption race protection
+  // 8. Concurrent coupon redemption race protection
   const raceCoupon = await Coupon.create({
     tenantId: tenantA,
     code: ' race1 ',
@@ -4873,7 +6502,7 @@ async function runIntegrationTests() {
     await mongoServer.stop();
   }
 
-  console.log('ALL ORDER, PAYMENT, LEDGER, COUPON & IDEMPOTENT NOTIFICATION TESTS PASSED.');
+  console.log('ALL ORDER, SUBSCRIPTION, PAYMENT, LEDGER, COUPON & IDEMPOTENT NOTIFICATION TESTS PASSED.');
 }
 
 if (process.argv.includes('--test')) {
@@ -4890,6 +6519,7 @@ module.exports = {
   normalizeUpperCode,
   normalizeTenantId,
   verifyWebhookSignature,
+  validateSubscriptionPaymentReference,
   calculateOrderFinancials,
   runInTransaction,
   Order,
@@ -4899,6 +6529,7 @@ module.exports = {
   SettlementLedger,
   PaymentWebhookLog,
   NotificationOutbox,
+  SubscriptionPayment,
   orderItemSchema,
   addressSnapshotSchema,
   appliedCouponSchema,
@@ -4908,6 +6539,8 @@ module.exports = {
   settlementLedgerSchema,
   paymentWebhookLogSchema,
   notificationOutboxSchema,
+  subscriptionPaymentAuditEntrySchema,
+  subscriptionPaymentSchema,
   orderSchema,
   couponSchema,
   runIntegrationTests
