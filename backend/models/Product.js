@@ -13,9 +13,35 @@ const ALLOWED_CURRENCIES = [
   'SAR'
 ];
 
+const SUBSCRIPTION_PLANS = Object.freeze({
+  FREE: 'FREE',
+  STARTER: 'STARTER',
+  PRO: 'PRO'
+});
+
+const SUBSCRIPTION_STATUSES = Object.freeze({
+  ACTIVE: 'ACTIVE',
+  EXPIRED: 'EXPIRED',
+  CANCELLED: 'CANCELLED',
+  SUSPENDED: 'SUSPENDED'
+});
+
+const PLAN_LIMIT_ERROR_CODES = Object.freeze({
+  PLAN_EXPIRED: 'PLAN_EXPIRED',
+  PLAN_INACTIVE: 'PLAN_INACTIVE',
+  PRODUCT_LIMIT_REACHED: 'PRODUCT_LIMIT_REACHED',
+  VARIANTS_NOT_ALLOWED: 'VARIANTS_NOT_ALLOWED',
+  VARIANT_LIMIT_EXCEEDED: 'VARIANT_LIMIT_EXCEEDED',
+  CUSTOMIZATION_NOT_ALLOWED: 'CUSTOMIZATION_NOT_ALLOWED',
+  IMAGE_LIMIT_EXCEEDED: 'IMAGE_LIMIT_EXCEEDED',
+  TAG_LIMIT_EXCEEDED: 'TAG_LIMIT_EXCEEDED',
+  QUOTA_RECONCILIATION_FAILED: 'QUOTA_RECONCILIATION_FAILED'
+});
+
 const MAX_IMAGES = 10;
 const MAX_TAGS = 20;
 const MAX_VARIANTS = 50;
+const MAX_CUSTOMIZATION_FIELDS = 15;
 const MAX_PRICE_MINOR_UNITS = 100_000_000_000;
 const MAX_WEIGHT_GRAMS = 500_000;
 const MAX_LOW_STOCK_THRESHOLD = 10_000;
@@ -38,18 +64,199 @@ const NOTIFICATION_EVENTS = Object.freeze({
   VARIANT_LOW_STOCK: 'VARIANT_LOW_STOCK',
   VARIANT_OUT_OF_STOCK: 'VARIANT_OUT_OF_STOCK',
   VARIANT_STOCK_RESTORED: 'VARIANT_STOCK_RESTORED',
-  OWNERSHIP_SECURITY_ALERT: 'OWNERSHIP_SECURITY_ALERT'
+  OWNERSHIP_SECURITY_ALERT: 'OWNERSHIP_SECURITY_ALERT',
+  PLAN_LIMIT_BLOCKED: 'PLAN_LIMIT_BLOCKED',
+  PLAN_DOWNGRADE_DEACTIVATED: 'PLAN_DOWNGRADE_DEACTIVATED',
+  PLAN_QUOTA_RECONCILED: 'PLAN_QUOTA_RECONCILED'
 });
 
 // --------------------------------------------------
-// 1. Common & Security Helpers
+// 0. Plan Policy, Quota & Error Helpers
 // --------------------------------------------------
 
-function isSafeInteger(value) {
-  return (
-    typeof value === 'number' &&
-    Number.isSafeInteger(value)
+function parsePositiveIntEnv(envName, fallback) {
+  const raw = process.env[envName];
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return fallback;
+  }
+  const parsed = Number.parseInt(String(raw).trim(), 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    return fallback;
+  }
+  return parsed;
+}
+
+function parseBoolEnv(envName, fallback) {
+  const raw = process.env[envName];
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return fallback;
+  }
+  const normalized = String(raw).trim().toLowerCase();
+  if (['true', '1', 'yes', 'on'].includes(normalized)) return true;
+  if (['false', '0', 'no', 'off'].includes(normalized)) return false;
+  return fallback;
+}
+
+function getPlanCatalog() {
+  const freeMaxProducts = parsePositiveIntEnv('FREE_MAX_PRODUCTS', 10);
+  const starterMaxProducts = parsePositiveIntEnv('STARTER_MAX_PRODUCTS', 100);
+  const proMaxProductsEnv = process.env.PRO_MAX_PRODUCTS;
+  const proMaxProducts =
+    proMaxProductsEnv === undefined ||
+    proMaxProductsEnv === null ||
+    String(proMaxProductsEnv).trim() === '' ||
+    String(proMaxProductsEnv).trim().toLowerCase() === 'unlimited'
+      ? null
+      : parsePositiveIntEnv('PRO_MAX_PRODUCTS', null);
+
+  return Object.freeze({
+    [SUBSCRIPTION_PLANS.FREE]: Object.freeze({
+      plan: SUBSCRIPTION_PLANS.FREE,
+      maxProducts: freeMaxProducts,
+      canUseVariants: parseBoolEnv('FREE_ALLOW_VARIANTS', false),
+      maxVariantsPerProduct: parsePositiveIntEnv('FREE_MAX_VARIANTS', 0),
+      canCustomize: parseBoolEnv('FREE_ALLOW_CUSTOMIZATION', false),
+      maxCustomizationFields: parsePositiveIntEnv('FREE_MAX_CUSTOMIZATION_FIELDS', 0),
+      maxImagesPerProduct: Math.min(
+        MAX_IMAGES,
+        parsePositiveIntEnv('FREE_MAX_IMAGES', 3)
+      ),
+      maxTagsPerProduct: Math.min(
+        MAX_TAGS,
+        parsePositiveIntEnv('FREE_MAX_TAGS', 5)
+      ),
+      visibleAfterExpiry: parseBoolEnv('FREE_VISIBLE_AFTER_EXPIRY', true)
+    }),
+    [SUBSCRIPTION_PLANS.STARTER]: Object.freeze({
+      plan: SUBSCRIPTION_PLANS.STARTER,
+      maxProducts: starterMaxProducts,
+      canUseVariants: parseBoolEnv('STARTER_ALLOW_VARIANTS', true),
+      maxVariantsPerProduct: Math.min(
+        MAX_VARIANTS,
+        parsePositiveIntEnv('STARTER_MAX_VARIANTS', 15)
+      ),
+      canCustomize: parseBoolEnv('STARTER_ALLOW_CUSTOMIZATION', true),
+      maxCustomizationFields: Math.min(
+        MAX_CUSTOMIZATION_FIELDS,
+        parsePositiveIntEnv('STARTER_MAX_CUSTOMIZATION_FIELDS', 5)
+      ),
+      maxImagesPerProduct: Math.min(
+        MAX_IMAGES,
+        parsePositiveIntEnv('STARTER_MAX_IMAGES', 7)
+      ),
+      maxTagsPerProduct: Math.min(
+        MAX_TAGS,
+        parsePositiveIntEnv('STARTER_MAX_TAGS', 12)
+      ),
+      visibleAfterExpiry: parseBoolEnv('STARTER_VISIBLE_AFTER_EXPIRY', false)
+    }),
+    [SUBSCRIPTION_PLANS.PRO]: Object.freeze({
+      plan: SUBSCRIPTION_PLANS.PRO,
+      maxProducts: proMaxProducts,
+      canUseVariants: parseBoolEnv('PRO_ALLOW_VARIANTS', true),
+      maxVariantsPerProduct: Math.min(
+        MAX_VARIANTS,
+        parsePositiveIntEnv('PRO_MAX_VARIANTS', MAX_VARIANTS)
+      ),
+      canCustomize: parseBoolEnv('PRO_ALLOW_CUSTOMIZATION', true),
+      maxCustomizationFields: Math.min(
+        MAX_CUSTOMIZATION_FIELDS,
+        parsePositiveIntEnv('PRO_MAX_CUSTOMIZATION_FIELDS', MAX_CUSTOMIZATION_FIELDS)
+      ),
+      maxImagesPerProduct: Math.min(
+        MAX_IMAGES,
+        parsePositiveIntEnv('PRO_MAX_IMAGES', MAX_IMAGES)
+      ),
+      maxTagsPerProduct: Math.min(
+        MAX_TAGS,
+        parsePositiveIntEnv('PRO_MAX_TAGS', MAX_TAGS)
+      ),
+      visibleAfterExpiry: parseBoolEnv('PRO_VISIBLE_AFTER_EXPIRY', false)
+    })
+  });
+}
+
+function normalizePlanName(plan) {
+  if (typeof plan !== 'string') return SUBSCRIPTION_PLANS.FREE;
+  const cleaned = plan.trim().toUpperCase();
+  if (Object.prototype.hasOwnProperty.call(SUBSCRIPTION_PLANS, cleaned)) {
+    return cleaned;
+  }
+  return SUBSCRIPTION_PLANS.FREE;
+}
+
+function createPlanLimitError(message, code, details = {}) {
+  const err = new Error(message);
+  err.name = 'PlanLimitError';
+  err.code = code || PLAN_LIMIT_ERROR_CODES.PRODUCT_LIMIT_REACHED;
+  err.statusCode = 403;
+  err.isOperational = true;
+  err.details = details;
+  return err;
+}
+
+function normalizeSubscriptionContext(subscription = null, now = new Date()) {
+  const catalog = getPlanCatalog();
+  const effectiveNow = now instanceof Date && !Number.isNaN(now.getTime())
+    ? now
+    : new Date();
+
+  if (!subscription) {
+    const policy = catalog[SUBSCRIPTION_PLANS.FREE];
+    return {
+      plan: SUBSCRIPTION_PLANS.FREE,
+      status: SUBSCRIPTION_STATUSES.ACTIVE,
+      isExpired: false,
+      isOperational: true,
+      expiresAt: null,
+      policy
+    };
+  }
+
+  const plan = normalizePlanName(
+    subscription.plan ||
+      subscription.tier ||
+      subscription.subscriptionPlan ||
+      subscription.planCode
   );
+  const rawStatus =
+    typeof subscription.status === 'string'
+      ? subscription.status.trim().toUpperCase()
+      : SUBSCRIPTION_STATUSES.ACTIVE;
+
+  const expiresAtRaw =
+    subscription.expiresAt ||
+    subscription.currentPeriodEnd ||
+    subscription.subscriptionExpiresAt ||
+    null;
+
+  const expiresAt = expiresAtRaw ? new Date(expiresAtRaw) : null;
+  const hasValidExpiry = expiresAt && !Number.isNaN(expiresAt.getTime());
+  const isExpiredByDate = hasValidExpiry && expiresAt.getTime() <= effectiveNow.getTime();
+  const isExpired =
+    rawStatus === SUBSCRIPTION_STATUSES.EXPIRED || isExpiredByDate;
+
+  const status = isExpired
+    ? SUBSCRIPTION_STATUSES.EXPIRED
+    : Object.prototype.hasOwnProperty.call(SUBSCRIPTION_STATUSES, rawStatus)
+      ? rawStatus
+      : SUBSCRIPTION_STATUSES.ACTIVE;
+
+  const isOperational =
+    !isExpired &&
+    status !== SUBSCRIPTION_STATUSES.CANCELLED &&
+    status !== SUBSCRIPTION_STATUSES.SUSPENDED;
+
+  const policy = catalog[plan] || catalog[SUBSCRIPTION_PLANS.FREE];
+
+  return {
+    plan,
+    status,
+    isExpired,
+    isOperational,
+    expiresAt: hasValidExpiry ? expiresAt : null,
+    policy
+  };
 }
 
 function isPlainObject(value) {
@@ -57,6 +264,13 @@ function isPlainObject(value) {
     value !== null &&
     typeof value === 'object' &&
     !Array.isArray(value)
+  );
+}
+
+function isSafeInteger(value) {
+  return (
+    typeof value === 'number' &&
+    Number.isSafeInteger(value)
   );
 }
 
@@ -92,6 +306,10 @@ function isValidObjectId(id) {
   const str = toObjectIdString(id);
   return Boolean(str) && mongoose.Types.ObjectId.isValid(str);
 }
+
+// --------------------------------------------------
+// 1. Common & Security Helpers
+// --------------------------------------------------
 
 function slugifyTitle(value) {
   if (typeof value !== 'string') return '';
@@ -143,7 +361,11 @@ function sanitizeTag(value) {
     .slice(0, 40);
 }
 
-function normalizeTagsArray(rawTags) {
+function normalizeTagsArray(rawTags, maxTags = MAX_TAGS) {
+  const effectiveMax = isSafeInteger(maxTags) && maxTags >= 0
+    ? Math.min(MAX_TAGS, maxTags)
+    : MAX_TAGS;
+
   const cleaned = Array.isArray(rawTags)
     ? rawTags
         .map(sanitizeTag)
@@ -152,16 +374,26 @@ function normalizeTagsArray(rawTags) {
 
   const unique = [...new Set(cleaned)];
 
-  if (unique.length > MAX_TAGS) {
-    throw new Error(
-      `Maximum ${MAX_TAGS} tags are allowed.`
+  if (unique.length > effectiveMax) {
+    throw createPlanLimitError(
+      `Maximum ${effectiveMax} tags are allowed for your plan.`,
+      PLAN_LIMIT_ERROR_CODES.TAG_LIMIT_EXCEEDED,
+      { maxTags: effectiveMax, received: unique.length }
     );
   }
 
   return unique;
 }
 
-function normalizeImagesAndPrimary(rawImages, rawImageUrl) {
+function normalizeImagesAndPrimary(
+  rawImages,
+  rawImageUrl,
+  maxImages = MAX_IMAGES
+) {
+  const effectiveMax = isSafeInteger(maxImages) && maxImages >= 0
+    ? Math.min(MAX_IMAGES, maxImages)
+    : MAX_IMAGES;
+
   const cleanedImages = Array.isArray(rawImages)
     ? [
         ...new Set(
@@ -174,9 +406,11 @@ function normalizeImagesAndPrimary(rawImages, rawImageUrl) {
 
   if (primaryImage) {
     if (!cleanedImages.includes(primaryImage)) {
-      if (cleanedImages.length >= MAX_IMAGES) {
-        throw new Error(
-          `Maximum ${MAX_IMAGES} images are allowed.`
+      if (cleanedImages.length >= effectiveMax) {
+        throw createPlanLimitError(
+          `Maximum ${effectiveMax} images are allowed for your plan.`,
+          PLAN_LIMIT_ERROR_CODES.IMAGE_LIMIT_EXCEEDED,
+          { maxImages: effectiveMax }
         );
       }
       cleanedImages.unshift(primaryImage);
@@ -185,9 +419,11 @@ function normalizeImagesAndPrimary(rawImages, rawImageUrl) {
     primaryImage = cleanedImages[0];
   }
 
-  if (cleanedImages.length > MAX_IMAGES) {
-    throw new Error(
-      `Maximum ${MAX_IMAGES} images are allowed.`
+  if (cleanedImages.length > effectiveMax) {
+    throw createPlanLimitError(
+      `Maximum ${effectiveMax} images are allowed for your plan.`,
+      PLAN_LIMIT_ERROR_CODES.IMAGE_LIMIT_EXCEEDED,
+      { maxImages: effectiveMax, received: cleanedImages.length }
     );
   }
 
@@ -195,6 +431,118 @@ function normalizeImagesAndPrimary(rawImages, rawImageUrl) {
     images: cleanedImages,
     imageUrl: primaryImage
   };
+}
+
+function normalizeCustomizationConfig(
+  rawCustomization,
+  planContext = null
+) {
+  const source = isPlainObject(rawCustomization) ? rawCustomization : {};
+  const enabled = Boolean(source.enabled);
+  const instructions = stripControlChars(source.instructions || '').slice(0, 500);
+  const rawFields = Array.isArray(source.fields) ? source.fields : [];
+
+  if (rawFields.length > MAX_CUSTOMIZATION_FIELDS) {
+    throw new Error(
+      `Maximum ${MAX_CUSTOMIZATION_FIELDS} customization fields are allowed.`
+    );
+  }
+
+  const seenNames = new Set();
+  const fields = rawFields.map((item, idx) => {
+    if (!isPlainObject(item)) {
+      throw new Error('Invalid customization field definition.');
+    }
+
+    const label = stripControlChars(item.label || '').slice(0, 60);
+    const rawKey = stripControlChars(item.key || label || `field_${idx + 1}`)
+      .toLowerCase()
+      .replace(/[^a-z0-9_]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 40);
+
+    const key = rawKey || `field_${idx + 1}`;
+    if (!label) {
+      throw new Error('Customization field label is required.');
+    }
+    if (seenNames.has(key)) {
+      throw new Error(`Duplicate customization field key: ${key}`);
+    }
+    seenNames.add(key);
+
+    const allowedTypes = ['TEXT', 'NUMBER', 'SELECT', 'FILE_NOTE'];
+    const rawType = typeof item.type === 'string'
+      ? item.type.trim().toUpperCase()
+      : 'TEXT';
+    const type = allowedTypes.includes(rawType) ? rawType : 'TEXT';
+
+    const maxLength =
+      item.maxLength === undefined
+        ? 120
+        : isSafeInteger(item.maxLength) && item.maxLength >= 1 && item.maxLength <= 500
+          ? item.maxLength
+          : 120;
+
+    const additionalPrice =
+      item.additionalPrice === undefined ? 0 : item.additionalPrice;
+
+    if (
+      !isSafeInteger(additionalPrice) ||
+      additionalPrice < 0 ||
+      additionalPrice > MAX_PRICE_MINOR_UNITS
+    ) {
+      throw new Error(
+        'Customization field additional price must be a non-negative safe integer.'
+      );
+    }
+
+    const options = Array.isArray(item.options)
+      ? [...new Set(item.options.map((opt) => stripControlChars(String(opt || '')).slice(0, 80)).filter(Boolean))].slice(0, 30)
+      : [];
+
+    return {
+      key,
+      label,
+      type,
+      required: Boolean(item.required),
+      maxLength,
+      additionalPrice,
+      options
+    };
+  });
+
+  const normalized = {
+    enabled: enabled || fields.length > 0,
+    instructions,
+    fields
+  };
+
+  if (planContext) {
+    const { policy, plan } = planContext;
+    if (normalized.enabled && !policy.canCustomize) {
+      throw createPlanLimitError(
+        `Product customization is not available on the ${plan} plan.`,
+        PLAN_LIMIT_ERROR_CODES.CUSTOMIZATION_NOT_ALLOWED,
+        { plan }
+      );
+    }
+    if (
+      normalized.enabled &&
+      normalized.fields.length > policy.maxCustomizationFields
+    ) {
+      throw createPlanLimitError(
+        `Your ${plan} plan allows at most ${policy.maxCustomizationFields} customization fields per product.`,
+        PLAN_LIMIT_ERROR_CODES.CUSTOMIZATION_NOT_ALLOWED,
+        {
+          plan,
+          maxCustomizationFields: policy.maxCustomizationFields,
+          received: normalized.fields.length
+        }
+      );
+    }
+  }
+
+  return normalized;
 }
 
 function buildSeo(rawSeo, fallbackName, fallbackDesc, fallbackParts) {
@@ -466,15 +814,43 @@ function removeImmutableUpdateFields(update) {
 // 3. Variant Normalization & Validation
 // --------------------------------------------------
 
-function normalizeAndValidateVariants(variants, basePrice) {
+function normalizeAndValidateVariants(
+  variants,
+  basePrice,
+  planContext = null
+) {
   if (!Array.isArray(variants)) {
     throw new Error('Variants must be an array.');
   }
 
   if (variants.length > MAX_VARIANTS) {
-    throw new Error(
-      `Maximum ${MAX_VARIANTS} variants are allowed.`
+    throw createPlanLimitError(
+      `Maximum ${MAX_VARIANTS} variants are allowed.`,
+      PLAN_LIMIT_ERROR_CODES.VARIANT_LIMIT_EXCEEDED,
+      { maxVariants: MAX_VARIANTS, received: variants.length }
     );
+  }
+
+  if (planContext) {
+    const { plan, policy } = planContext;
+    if (variants.length > 0 && !policy.canUseVariants) {
+      throw createPlanLimitError(
+        `Product variants are not available on the ${plan} plan.`,
+        PLAN_LIMIT_ERROR_CODES.VARIANTS_NOT_ALLOWED,
+        { plan }
+      );
+    }
+    if (variants.length > policy.maxVariantsPerProduct) {
+      throw createPlanLimitError(
+        `Your ${plan} plan allows at most ${policy.maxVariantsPerProduct} variants per product.`,
+        PLAN_LIMIT_ERROR_CODES.VARIANT_LIMIT_EXCEEDED,
+        {
+          plan,
+          maxVariantsPerProduct: policy.maxVariantsPerProduct,
+          received: variants.length
+        }
+      );
+    }
   }
 
   if (
@@ -623,11 +999,6 @@ function normalizeAndValidateVariants(variants, basePrice) {
 // 4. Notification & Stock Alert Engine (Deduplicated)
 // --------------------------------------------------
 
-/**
- * Generates deduplicated notification payloads when stock changes
- * (for example during order checkout or restocking) without
- * re-firing on unrelated updates.
- */
 function evaluateStockTransitionNotifications({
   productId,
   tenantId,
@@ -668,7 +1039,6 @@ function evaluateStockTransitionNotifications({
   };
 
   if (nextStock <= 0) {
-    // Out of stock reached
     if (!outOfStockAlertSent) {
       events.push({
         type: variant
@@ -679,10 +1049,8 @@ function evaluateStockTransitionNotifications({
       });
       outOfStockAlertSent = true;
     }
-    // Clear low-stock flag so restocking from 0 can cleanly trigger low/restored logic
     lowStockAlertSent = false;
   } else {
-    // Stock is positive (> 0)
     const wasOutOfStock = prevStock <= 0 || outOfStockAlertSent;
     outOfStockAlertSent = false;
 
@@ -697,7 +1065,6 @@ function evaluateStockTransitionNotifications({
     }
 
     if (nextStock <= safeThreshold) {
-      // Fire low stock alert ONLY once while within threshold
       if (!lowStockAlertSent) {
         events.push({
           type: variant
@@ -709,7 +1076,6 @@ function evaluateStockTransitionNotifications({
         lowStockAlertSent = true;
       }
     } else {
-      // Stock recovered above threshold -> reset low stock alert flag
       lowStockAlertSent = false;
     }
   }
@@ -760,7 +1126,6 @@ function collectProductAndVariantStockEvents({
       notifications.push(...res.events);
     }
 
-    // Keep root alert flags synchronized with aggregate stock without firing duplicate root alerts
     const rootEval = evaluateStockTransitionNotifications({
       productId: docLike._id,
       tenantId: docLike.tenantId,
@@ -849,7 +1214,7 @@ async function flushNotifications(notifications, dispatcher) {
 }
 
 // --------------------------------------------------
-// 5. Variant Schema
+// 5. Variant & Customization Sub-Schemas
 // --------------------------------------------------
 
 const variantSchema = new mongoose.Schema(
@@ -942,6 +1307,56 @@ const variantSchema = new mongoose.Schema(
   }
 );
 
+const customizationFieldSchema = new mongoose.Schema(
+  {
+    key: {
+      type: String,
+      required: true,
+      trim: true,
+      maxlength: 40
+    },
+    label: {
+      type: String,
+      required: true,
+      trim: true,
+      maxlength: 60
+    },
+    type: {
+      type: String,
+      enum: ['TEXT', 'NUMBER', 'SELECT', 'FILE_NOTE'],
+      default: 'TEXT'
+    },
+    required: {
+      type: Boolean,
+      default: false
+    },
+    maxLength: {
+      type: Number,
+      default: 120,
+      min: 1,
+      max: 500
+    },
+    additionalPrice: {
+      type: Number,
+      default: 0,
+      min: 0,
+      max: MAX_PRICE_MINOR_UNITS,
+      validate: {
+        validator: isSafeInteger,
+        message: 'Customization field additional price must be a safe integer.'
+      }
+    },
+    options: {
+      type: [String],
+      default: []
+    }
+  },
+  {
+    _id: false,
+    strict: 'throw'
+  }
+);
+
 // --------------------------------------------------
 // 6. Main Product Schema
 // --------------------------------------------------
@@ -965,6 +1380,18 @@ const productSchema = new mongoose.Schema(
       ref: 'Creator',
       required: true,
       immutable: true,
+      index: true
+    },
+
+    planSnapshot: {
+      type: String,
+      enum: Object.values(SUBSCRIPTION_PLANS),
+      default: SUBSCRIPTION_PLANS.FREE
+    },
+
+    archivedByPlanDowngrade: {
+      type: Boolean,
+      default: false,
       index: true
     },
 
@@ -1057,6 +1484,22 @@ const productSchema = new mongoose.Schema(
     variants: {
       type: [variantSchema],
       default: []
+    },
+
+    customization: {
+      type: new mongoose.Schema(
+        {
+          enabled: { type: Boolean, default: false },
+          instructions: { type: String, trim: true, maxlength: 500, default: '' },
+          fields: { type: [customizationFieldSchema], default: [] }
+        },
+        { _id: false, strict: 'throw' }
+      ),
+      default: () => ({
+        enabled: false,
+        instructions: '',
+        fields: []
+      })
     },
 
     weight: {
@@ -1246,7 +1689,7 @@ const productSchema = new mongoose.Schema(
 );
 
 // --------------------------------------------------
-// 7. Virtuals & Instance Helpers (Ownership, Stock, Checkout)
+// 7. Virtuals & Instance Helpers (Plan, Ownership, Stock, Checkout)
 // --------------------------------------------------
 
 productSchema.virtual('isOutOfStock').get(function () {
@@ -1258,6 +1701,23 @@ productSchema.virtual('isLowStock').get(function () {
   const threshold = this.lowStockThreshold ?? 3;
   return stock > 0 && stock <= threshold;
 });
+
+productSchema.methods.setSubscriptionContext = function (subscription = null, now = new Date()) {
+  this._subscriptionContext = normalizeSubscriptionContext(subscription, now);
+  this.planSnapshot = this._subscriptionContext.plan;
+  return this._subscriptionContext;
+};
+
+productSchema.methods.isVisibleForSubscription = function (subscription = null, now = new Date()) {
+  if (this.isDeleted || !this.isActive || this.archivedByPlanDowngrade) {
+    return false;
+  }
+  const ctx = normalizeSubscriptionContext(subscription, now);
+  if (ctx.isExpired && !ctx.policy.visibleAfterExpiry) {
+    return false;
+  }
+  return true;
+};
 
 productSchema.methods.assertOwnership = function (
   actorCreatorId,
@@ -1299,7 +1759,10 @@ productSchema.methods.assertOwnership = function (
 
 productSchema.methods.toOrderLineItem = function ({
   variantId = null,
-  quantity = 1
+  quantity = 1,
+  subscription = null,
+  customizationInput = null,
+  now = new Date()
 } = {}) {
   if (!isSafeInteger(quantity) || quantity < 1) {
     throw new Error('Quantity must be a positive safe integer.');
@@ -1309,8 +1772,57 @@ productSchema.methods.toOrderLineItem = function ({
     throw new Error('Deleted product is not available for purchase.');
   }
 
-  if (!this.isActive) {
+  if (!this.isActive || this.archivedByPlanDowngrade) {
     throw new Error('Inactive product is not available for purchase.');
+  }
+
+  if (!this.isVisibleForSubscription(subscription, now)) {
+    throw createPlanLimitError(
+      'Product is currently unavailable due to an expired creator subscription plan.',
+      PLAN_LIMIT_ERROR_CODES.PLAN_EXPIRED,
+      { productId: this._id, tenantId: this.tenantId, creatorId: this.creatorId }
+    );
+  }
+
+  let customizationFee = 0;
+  let normalizedCustomizationData = null;
+
+  const hasCustomization =
+    this.customization &&
+    this.customization.enabled &&
+    Array.isArray(this.customization.fields) &&
+    this.customization.fields.length > 0;
+
+  if (hasCustomization) {
+    const provided = isPlainObject(customizationInput) ? customizationInput : {};
+    normalizedCustomizationData = {};
+
+    for (const field of this.customization.fields) {
+      const rawVal = provided[field.key];
+      const hasVal =
+        rawVal !== undefined &&
+        rawVal !== null &&
+        String(rawVal).trim() !== '';
+
+      if (field.required && !hasVal) {
+        throw new Error(
+          `Customization field "${field.label}" is required.`
+        );
+      }
+
+      if (hasVal) {
+        const strVal = stripControlChars(String(rawVal)).slice(0, field.maxLength);
+        if (field.type === 'SELECT' && Array.isArray(field.options) && field.options.length > 0) {
+          if (!field.options.includes(strVal)) {
+            throw new Error(
+              `Invalid option selected for customization field "${field.label}".`
+            );
+          }
+        }
+        normalizedCustomizationData[field.key] = strVal;
+        customizationFee += field.additionalPrice || 0;
+      }
+    }
   }
 
   const hasVariants = Array.isArray(this.variants) && this.variants.length > 0;
@@ -1334,7 +1846,8 @@ productSchema.methods.toOrderLineItem = function ({
       throw new Error('Insufficient stock for selected variant.');
     }
 
-    const unitPrice = this.price + (matchedVariant.additionalPrice || 0);
+    const unitPrice =
+      this.price + (matchedVariant.additionalPrice || 0) + customizationFee;
     if (
       !isSafeInteger(unitPrice) ||
       unitPrice < 1 ||
@@ -1355,6 +1868,7 @@ productSchema.methods.toOrderLineItem = function ({
       currency: this.currency,
       priceAtPurchase: unitPrice,
       compareAtPriceAtPurchase: this.compareAtPrice || 0,
+      customizationData: normalizedCustomizationData,
       quantity
     };
   }
@@ -1367,6 +1881,15 @@ productSchema.methods.toOrderLineItem = function ({
     throw new Error('Insufficient product stock.');
   }
 
+  const unitPrice = this.price + customizationFee;
+  if (
+    !isSafeInteger(unitPrice) ||
+    unitPrice < 1 ||
+    unitPrice > MAX_PRICE_MINOR_UNITS
+  ) {
+    throw new Error('Invalid unit price.');
+  }
+
   return {
     tenantId: this.tenantId,
     creatorId: this.creatorId,
@@ -1377,21 +1900,479 @@ productSchema.methods.toOrderLineItem = function ({
     name: this.name,
     imageUrl: this.imageUrl,
     currency: this.currency,
-    priceAtPurchase: this.price,
+    priceAtPurchase: unitPrice,
     compareAtPriceAtPurchase: this.compareAtPrice || 0,
+    customizationData: normalizedCustomizationData,
     quantity
   };
 };
 
 // --------------------------------------------------
-// 8. Static Service Helpers (Ownership, Restore, Search, Atomic Order Stock)
+// 8. Static Service Helpers (Plan Limits, Quota, Downgrade, Expiry, Reconciliation)
 // --------------------------------------------------
+
+productSchema.statics.PLANS = SUBSCRIPTION_PLANS;
+productSchema.statics.PLAN_STATUSES = SUBSCRIPTION_STATUSES;
+productSchema.statics.PLAN_LIMIT_ERROR_CODES = PLAN_LIMIT_ERROR_CODES;
+productSchema.statics.getPlanCatalog = getPlanCatalog;
+productSchema.statics.normalizeSubscriptionContext = normalizeSubscriptionContext;
+productSchema.statics.createPlanLimitError = createPlanLimitError;
 
 productSchema.statics.setNotificationHandler = function (handler) {
   if (typeof handler !== 'function') {
     throw new Error('Notification handler must be a function.');
   }
   this.notificationHandler = handler;
+};
+
+/**
+ * Validates product quota, plan operational status, and plan capabilities
+ * for a creator before creating or restoring a product.
+ */
+productSchema.statics.validateQuotaAndPlan = async function ({
+  tenantId,
+  creatorId,
+  subscription = null,
+  productPayload = null,
+  excludeProductId = null,
+  countMode = 'ACTIVE_NON_DELETED', // 'ACTIVE_NON_DELETED' | 'ALL_NON_DELETED'
+  session = null,
+  now = new Date()
+} = {}) {
+  if (!isValidObjectId(creatorId)) {
+    throw new Error('Valid creatorId is required for quota validation.');
+  }
+
+  const normalizedTenant = normalizeTenantId(tenantId);
+  const creatorObjectId = new mongoose.Types.ObjectId(toObjectIdString(creatorId));
+  const ctx = normalizeSubscriptionContext(subscription, now);
+
+  if (!ctx.isOperational) {
+    const code = ctx.isExpired
+      ? PLAN_LIMIT_ERROR_CODES.PLAN_EXPIRED
+      : PLAN_LIMIT_ERROR_CODES.PLAN_INACTIVE;
+
+    throw createPlanLimitError(
+      ctx.isExpired
+        ? `Your ${ctx.plan} subscription plan has expired. Renew your plan to add or restore products.`
+        : `Your ${ctx.plan} subscription plan is currently ${ctx.status.toLowerCase()}.`,
+      code,
+      {
+        tenantId: normalizedTenant,
+        creatorId: creatorObjectId.toString(),
+        plan: ctx.plan,
+        status: ctx.status,
+        expiresAt: ctx.expiresAt
+      }
+    );
+  }
+
+  if (isPlainObject(productPayload)) {
+    if (Array.isArray(productPayload.variants) && productPayload.variants.length > 0) {
+      if (!ctx.policy.canUseVariants) {
+        throw createPlanLimitError(
+          `Product variants require STARTER or PRO plan (current plan: ${ctx.plan}).`,
+          PLAN_LIMIT_ERROR_CODES.VARIANTS_NOT_ALLOWED,
+          { plan: ctx.plan }
+        );
+      }
+      if (productPayload.variants.length > ctx.policy.maxVariantsPerProduct) {
+        throw createPlanLimitError(
+          `${ctx.plan} plan allows maximum ${ctx.policy.maxVariantsPerProduct} variants per product.`,
+          PLAN_LIMIT_ERROR_CODES.VARIANT_LIMIT_EXCEEDED,
+          {
+            plan: ctx.plan,
+            maxVariantsPerProduct: ctx.policy.maxVariantsPerProduct,
+            received: productPayload.variants.length
+          }
+        );
+      }
+    }
+
+    if (isPlainObject(productPayload.customization)) {
+      normalizeCustomizationConfig(productPayload.customization, ctx);
+    }
+  }
+
+  const maxProducts = ctx.policy.maxProducts;
+  if (maxProducts === null || maxProducts === undefined) {
+    return {
+      subscription: ctx,
+      currentCount: null,
+      maxProducts: null,
+      remainingQuota: null,
+      isUnlimited: true
+    };
+  }
+
+  const countFilter = {
+    tenantId: normalizedTenant,
+    creatorId: creatorObjectId,
+    isDeleted: false
+  };
+
+  if (countMode === 'ACTIVE_NON_DELETED') {
+    countFilter.isActive = true;
+    countFilter.archivedByPlanDowngrade = { $ne: true };
+  }
+
+  if (excludeProductId && isValidObjectId(excludeProductId)) {
+    countFilter._id = { $ne: new mongoose.Types.ObjectId(toObjectIdString(excludeProductId)) };
+  }
+
+  const countQuery = this.countDocuments(countFilter);
+  if (session) {
+    countQuery.session(session);
+  }
+
+  const currentCount = await countQuery;
+
+  if (currentCount >= maxProducts) {
+    const blockedEvent = {
+      type: NOTIFICATION_EVENTS.PLAN_LIMIT_BLOCKED,
+      dedupeKey: `PLAN_LIMIT:${normalizedTenant}:${creatorObjectId}:${ctx.plan}:${maxProducts}`,
+      tenantId: normalizedTenant,
+      creatorId: creatorObjectId,
+      plan: ctx.plan,
+      currentCount,
+      maxProducts,
+      occurredAt: new Date()
+    };
+    await flushNotifications([blockedEvent]);
+
+    throw createPlanLimitError(
+      `${ctx.plan} plan product limit reached (${currentCount}/${maxProducts}). Upgrade your plan to add more products.`,
+      PLAN_LIMIT_ERROR_CODES.PRODUCT_LIMIT_REACHED,
+      {
+        tenantId: normalizedTenant,
+        creatorId: creatorObjectId.toString(),
+        plan: ctx.plan,
+        currentCount,
+        maxProducts
+      }
+    );
+  }
+
+  return {
+    subscription: ctx,
+    currentCount,
+    maxProducts,
+    remainingQuota: Math.max(0, maxProducts - currentCount - 1),
+    isUnlimited: false
+  };
+};
+
+/**
+ * Dedicated helper to create a product with explicit subscription/plan enforcement.
+ */
+productSchema.statics.createWithPlanCheck = async function (
+  data = {},
+  { subscription = null, session = null, now = new Date() } = {}
+) {
+  if (!isPlainObject(data)) {
+    throw new Error('Product payload must be an object.');
+  }
+
+  const tenantId = normalizeTenantId(data.tenantId);
+  const creatorId = toObjectIdString(data.creatorId);
+
+  const quotaInfo = await this.validateQuotaAndPlan({
+    tenantId,
+    creatorId,
+    subscription,
+    productPayload: data,
+    session,
+    now
+  });
+
+  const doc = new this({
+    ...data,
+    tenantId,
+    planSnapshot: quotaInfo.subscription.plan,
+    archivedByPlanDowngrade: false
+  });
+  doc.setSubscriptionContext(subscription, now);
+
+  await doc.save({ session });
+  return doc;
+};
+
+/**
+ * Enforces product limits when a creator's subscription downgrades (e.g., PRO -> STARTER -> FREE).
+ * Keeps the newest `maxProducts` active products and deactivates excess ones cleanly.
+ */
+productSchema.statics.enforcePlanDowngrade = async function ({
+  tenantId,
+  creatorId,
+  newSubscription = null,
+  session = null,
+  now = new Date()
+} = {}) {
+  if (!isValidObjectId(creatorId)) {
+    throw new Error('Valid creatorId is required for plan downgrade.');
+  }
+
+  const normalizedTenant = normalizeTenantId(tenantId);
+  const creatorObjectId = new mongoose.Types.ObjectId(toObjectIdString(creatorId));
+  const ctx = normalizeSubscriptionContext(newSubscription, now);
+  const maxProducts = ctx.policy.maxProducts;
+
+  const activeFilter = {
+    tenantId: normalizedTenant,
+    creatorId: creatorObjectId,
+    isDeleted: false,
+    isActive: true
+  };
+
+  const activeQuery = this.find(activeFilter)
+    .sort({ createdAt: -1, _id: -1 })
+    .select('_id name sku isActive archivedByPlanDowngrade planSnapshot');
+
+  if (session) {
+    activeQuery.session(session);
+  }
+
+  const activeProducts = await activeQuery;
+
+  // Stamp current plan snapshot on active products
+  if (activeProducts.length > 0) {
+    const allIds = activeProducts.map((p) => p._id);
+    const stampUpdate = this.updateMany(
+      { _id: { $in: allIds } },
+      { $set: { planSnapshot: ctx.plan } }
+    );
+    if (session) stampUpdate.session(session);
+    await stampUpdate;
+  }
+
+  if (maxProducts === null || maxProducts === undefined) {
+    return {
+      plan: ctx.plan,
+      maxProducts: null,
+      keptActiveCount: activeProducts.length,
+      deactivatedCount: 0,
+      deactivatedIds: []
+    };
+  }
+
+  if (activeProducts.length <= maxProducts) {
+    return {
+      plan: ctx.plan,
+      maxProducts,
+      keptActiveCount: activeProducts.length,
+      deactivatedCount: 0,
+      deactivatedIds: []
+    };
+  }
+
+  const excessProducts = activeProducts.slice(maxProducts);
+  const excessIds = excessProducts.map((p) => p._id);
+
+  const deactivateQuery = this.updateMany(
+    {
+      _id: { $in: excessIds },
+      tenantId: normalizedTenant,
+      creatorId: creatorObjectId
+    },
+    {
+      $set: {
+        isActive: false,
+        archivedByPlanDowngrade: true,
+        planSnapshot: ctx.plan
+      }
+    }
+  );
+
+  if (session) {
+    deactivateQuery.session(session);
+  }
+
+  await deactivateQuery;
+
+  const downgradeEvents = excessProducts.map((p) => ({
+    type: NOTIFICATION_EVENTS.PLAN_DOWNGRADE_DEACTIVATED,
+    dedupeKey: `DOWNGRADE:${p._id}:${ctx.plan}`,
+    tenantId: normalizedTenant,
+    creatorId: creatorObjectId,
+    productId: p._id,
+    productName: p.name,
+    sku: p.sku,
+    plan: ctx.plan,
+    maxProducts,
+    occurredAt: new Date()
+  }));
+
+  await flushNotifications(downgradeEvents);
+
+  return {
+    plan: ctx.plan,
+    maxProducts,
+    keptActiveCount: maxProducts,
+    deactivatedCount: excessIds.length,
+    deactivatedIds: excessIds
+  };
+};
+
+/**
+ * Reconciles a creator's product quota against their current plan and status:
+ * - If plan is expired/inactive and `visibleAfterExpiry` is false, hides/deactivates storefront-active products.
+ * - If plan has a quota cap and active products exceed the cap, deactivates excess products.
+ * - If plan was upgraded or renewed and products were previously archived by downgrade/expiry,
+ *   optionally reactivates up to the allowed quota (`autoReactivate = true`).
+ */
+productSchema.statics.reconcileProductQuota = async function ({
+  tenantId,
+  creatorId,
+  subscription = null,
+  autoReactivate = true,
+  session = null,
+  now = new Date()
+} = {}) {
+  if (!isValidObjectId(creatorId)) {
+    throw new Error('Valid creatorId is required for quota reconciliation.');
+  }
+
+  const normalizedTenant = normalizeTenantId(tenantId);
+  const creatorObjectId = new mongoose.Types.ObjectId(toObjectIdString(creatorId));
+  const ctx = normalizeSubscriptionContext(subscription, now);
+  const maxProducts = ctx.policy.maxProducts;
+
+  let deactivatedCount = 0;
+  let reactivatedCount = 0;
+
+  if (!ctx.isOperational && !ctx.policy.visibleAfterExpiry) {
+    const activeToHideQuery = this.find({
+      tenantId: normalizedTenant,
+      creatorId: creatorObjectId,
+      isDeleted: false,
+      isActive: true
+    }).select('_id name sku');
+
+    if (session) activeToHideQuery.session(session);
+    const toHide = await activeToHideQuery;
+
+    if (toHide.length > 0) {
+      const hideIds = toHide.map((d) => d._id);
+      const hideUpdate = this.updateMany(
+        { _id: { $in: hideIds } },
+        {
+          $set: {
+            isActive: false,
+            archivedByPlanDowngrade: true,
+            planSnapshot: ctx.plan
+          }
+        }
+      );
+      if (session) hideUpdate.session(session);
+      await hideUpdate;
+      deactivatedCount = hideIds.length;
+    }
+  } else {
+    if (autoReactivate && ctx.isOperational) {
+      const currentActiveCountQuery = this.countDocuments({
+        tenantId: normalizedTenant,
+        creatorId: creatorObjectId,
+        isDeleted: false,
+        isActive: true
+      });
+      if (session) currentActiveCountQuery.session(session);
+      const currentActiveCount = await currentActiveCountQuery;
+
+      const availableSlots =
+        maxProducts === null || maxProducts === undefined
+          ? Infinity
+          : Math.max(0, maxProducts - currentActiveCount);
+
+      if (availableSlots > 0) {
+        const candidatesQuery = this.find({
+          tenantId: normalizedTenant,
+          creatorId: creatorObjectId,
+          isDeleted: false,
+          isActive: false,
+          archivedByPlanDowngrade: true
+        }).sort({ createdAt: 1, _id: 1 });
+
+        if (Number.isFinite(availableSlots)) {
+          candidatesQuery.limit(availableSlots);
+        }
+        if (session) candidatesQuery.session(session);
+
+        const candidates = await candidatesQuery.select('_id');
+        if (candidates.length > 0) {
+          const candidateIds = candidates.map((c) => c._id);
+          const restoreActiveQuery = this.updateMany(
+            { _id: { $in: candidateIds } },
+            {
+              $set: {
+                isActive: true,
+                archivedByPlanDowngrade: false,
+                planSnapshot: ctx.plan
+              }
+            }
+          );
+          if (session) restoreActiveQuery.session(session);
+          await restoreActiveQuery;
+          reactivatedCount = candidateIds.length;
+        }
+      }
+    }
+
+    if (maxProducts !== null && maxProducts !== undefined) {
+      const downgradeResult = await this.enforcePlanDowngrade({
+        tenantId: normalizedTenant,
+        creatorId: creatorObjectId,
+        newSubscription: subscription,
+        session,
+        now
+      });
+      deactivatedCount += downgradeResult.deactivatedCount;
+    }
+  }
+
+  const finalActiveCountQuery = this.countDocuments({
+    tenantId: normalizedTenant,
+    creatorId: creatorObjectId,
+    isDeleted: false,
+    isActive: true
+  });
+  if (session) finalActiveCountQuery.session(session);
+  const finalActiveCount = await finalActiveCountQuery;
+
+  const totalNonDeletedCountQuery = this.countDocuments({
+    tenantId: normalizedTenant,
+    creatorId: creatorObjectId,
+    isDeleted: false
+  });
+  if (session) totalNonDeletedCountQuery.session(session);
+  const totalNonDeletedCount = await totalNonDeletedCountQuery;
+
+  const report = {
+    tenantId: normalizedTenant,
+    creatorId: creatorObjectId.toString(),
+    plan: ctx.plan,
+    status: ctx.status,
+    isExpired: ctx.isExpired,
+    maxProducts,
+    activeCount: finalActiveCount,
+    totalNonDeletedCount,
+    exceedsQuota:
+      maxProducts !== null && maxProducts !== undefined
+        ? finalActiveCount > maxProducts
+        : false,
+    deactivatedCount,
+    reactivatedCount,
+    reconciledAt: new Date()
+  };
+
+  await flushNotifications([
+    {
+      type: NOTIFICATION_EVENTS.PLAN_QUOTA_RECONCILED,
+      dedupeKey: `RECONCILE:${normalizedTenant}:${creatorObjectId}:${ctx.plan}:${finalActiveCount}`,
+      ...report
+    }
+  ]);
+
+  return report;
 };
 
 productSchema.statics.verifyOwnershipOrAlert = async function ({
@@ -1442,8 +2423,10 @@ productSchema.statics.restoreProduct = async function ({
   productId,
   tenantId,
   actorCreatorId,
+  subscription = null,
   reactivate = false,
-  session = null
+  session = null,
+  now = new Date()
 }) {
   if (!isValidObjectId(productId)) {
     throw new Error('Invalid product ID.');
@@ -1471,6 +2454,35 @@ productSchema.statics.restoreProduct = async function ({
     throw new Error('Product is not deleted.');
   }
 
+  const ctx = normalizeSubscriptionContext(subscription, now);
+
+  if (!ctx.isOperational) {
+    throw createPlanLimitError(
+      ctx.isExpired
+        ? `Cannot restore product while ${ctx.plan} plan is expired.`
+        : `Cannot restore product while ${ctx.plan} plan is ${ctx.status.toLowerCase()}.`,
+      ctx.isExpired
+        ? PLAN_LIMIT_ERROR_CODES.PLAN_EXPIRED
+        : PLAN_LIMIT_ERROR_CODES.PLAN_INACTIVE,
+      { plan: ctx.plan, status: ctx.status, productId: doc._id }
+    );
+  }
+
+  // Enforce plan quota & feature compatibility on restore
+  await this.validateQuotaAndPlan({
+    tenantId: normalizedTenant,
+    creatorId: doc.creatorId,
+    subscription,
+    productPayload: {
+      variants: doc.variants,
+      customization: doc.customization
+    },
+    excludeProductId: doc._id,
+    countMode: reactivate ? 'ACTIVE_NON_DELETED' : 'ALL_NON_DELETED',
+    session,
+    now
+  });
+
   // Prevent restoring a deleted product whose slug or SKUs now collide with an active product
   const conflictQuery = this.findOne({
     tenantId: normalizedTenant,
@@ -1497,12 +2509,35 @@ productSchema.statics.restoreProduct = async function ({
 
   doc.isDeleted = false;
   doc.deletedAt = null;
+  doc.planSnapshot = ctx.plan;
+  doc.archivedByPlanDowngrade = false;
+  doc.setSubscriptionContext(subscription, now);
+
   if (reactivate) {
     doc.isActive = true;
   }
 
   await doc.save({ session });
   return doc;
+};
+
+/**
+ * Applies storefront visibility rules after subscription expiry.
+ */
+productSchema.statics.applyPostExpiryVisibilityFilter = function (
+  filter = {},
+  subscription = null,
+  now = new Date()
+) {
+  const nextFilter = { ...filter };
+  const ctx = normalizeSubscriptionContext(subscription, now);
+
+  if (ctx.isExpired && !ctx.policy.visibleAfterExpiry) {
+    // Force empty match on storefront queries when plan is expired and post-expiry visibility is disabled
+    nextFilter._id = null;
+  }
+
+  return nextFilter;
 };
 
 productSchema.statics.buildSearchFilter = function ({
@@ -1516,12 +2551,15 @@ productSchema.statics.buildSearchFilter = function ({
   minPrice = null,
   maxPrice = null,
   inStockOnly = false,
-  searchText = ''
+  searchText = '',
+  subscription = null,
+  now = new Date()
 } = {}) {
   const filter = {
     tenantId: normalizeTenantId(tenantId),
     isActive: true,
-    isDeleted: false
+    isDeleted: false,
+    archivedByPlanDowngrade: { $ne: true }
   };
 
   if (creatorId) {
@@ -1607,13 +2645,11 @@ productSchema.statics.buildSearchFilter = function ({
     filter.$text = { $search: cleanedSearch };
   }
 
-  return filter;
+  return this.applyPostExpiryVisibilityFilter(filter, subscription, now);
 };
 
 /**
  * Concurrency-safe atomic stock deduction for order placement.
- * Fires Low Stock / Out of Stock alerts ONLY on stock transition
- * so repeated unrelated updates never trigger duplicate alerts.
  */
 productSchema.statics.deductStockForOrder = async function ({
   productId,
@@ -1621,8 +2657,10 @@ productSchema.statics.deductStockForOrder = async function ({
   variantId = null,
   quantity = 1,
   orderId = null,
+  subscription = null,
   session = null,
-  notificationHandler = null
+  notificationHandler = null,
+  now = new Date()
 } = {}) {
   if (!isValidObjectId(productId)) {
     throw new Error('Invalid product ID.');
@@ -1638,12 +2676,21 @@ productSchema.statics.deductStockForOrder = async function ({
     _id: productId,
     tenantId: normalizedTenant,
     isActive: true,
-    isDeleted: false
+    isDeleted: false,
+    archivedByPlanDowngrade: { $ne: true }
   })
     .session(session || null);
 
   if (!currentDoc) {
     throw new Error('Product is not available or does not exist.');
+  }
+
+  if (!currentDoc.isVisibleForSubscription(subscription, now)) {
+    throw createPlanLimitError(
+      'Cannot place order: creator subscription plan is expired and storefront visibility is disabled.',
+      PLAN_LIMIT_ERROR_CODES.PLAN_EXPIRED,
+      { productId: currentDoc._id, tenantId: normalizedTenant }
+    );
   }
 
   const hasVariants = Array.isArray(currentDoc.variants) && currentDoc.variants.length > 0;
@@ -1803,7 +2850,6 @@ productSchema.statics.deductStockForOrder = async function ({
 
 /**
  * Concurrency-safe stock restoration (e.g., cancelled or refunded order).
- * Resets alert flags appropriately and emits stock restored notification if coming back from 0.
  */
 productSchema.statics.restoreStockForOrder = async function ({
   productId,
@@ -1956,7 +3002,7 @@ productSchema.statics.restoreStockForOrder = async function ({
 };
 
 // --------------------------------------------------
-// 9. Document Validation, Lifecycle & Notification Hooks
+// 9. Document Validation, Plan Enforcement, Lifecycle & Notification Hooks
 // --------------------------------------------------
 
 productSchema.pre('validate', async function () {
@@ -1968,6 +3014,15 @@ productSchema.pre('validate', async function () {
   if (!this.creatorId || !isValidObjectId(this.creatorId)) {
     throw new Error('Valid creatorId is required.');
   }
+
+  const planCtx = this._subscriptionContext
+    ? normalizeSubscriptionContext(this._subscriptionContext)
+    : normalizeSubscriptionContext({
+        plan: this.planSnapshot || SUBSCRIPTION_PLANS.FREE,
+        status: SUBSCRIPTION_STATUSES.ACTIVE
+      });
+
+  this.planSnapshot = planCtx.plan;
 
   this.name = stripControlChars(this.name || '');
   this.slug = normalizeSlug(this.slug, this.name);
@@ -2002,14 +3057,20 @@ productSchema.pre('validate', async function () {
     [this.name, this.brand, this.category]
   );
 
-  this.tags = normalizeTagsArray(this.tags);
+  this.tags = normalizeTagsArray(this.tags, planCtx.policy.maxTagsPerProduct);
 
   const normalizedMedia = normalizeImagesAndPrimary(
     this.images,
-    this.imageUrl
+    this.imageUrl,
+    planCtx.policy.maxImagesPerProduct
   );
   this.images = normalizedMedia.images;
   this.imageUrl = normalizedMedia.imageUrl;
+
+  this.customization = normalizeCustomizationConfig(
+    this.customization,
+    this._subscriptionContext ? planCtx : null
+  );
 
   if (this.isDeleted) {
     this.isActive = false;
@@ -2018,6 +3079,10 @@ productSchema.pre('validate', async function () {
     }
   } else {
     this.deletedAt = null;
+  }
+
+  if (this.isActive) {
+    this.archivedByPlanDowngrade = false;
   }
 
   const prevVariantsMap = new Map();
@@ -2037,7 +3102,8 @@ productSchema.pre('validate', async function () {
     totalStock
   } = normalizeAndValidateVariants(
     this.variants || [],
-    this.price
+    this.price,
+    this._subscriptionContext ? planCtx : null
   );
 
   this.variants = normalizedVariants;
@@ -2055,8 +3121,31 @@ productSchema.pre('validate', async function () {
   const allSkus = [this.sku, ...variantSkus];
   this.skuRegistry = [...new Set(allSkus)];
 
-  // Evaluate stock alerts ONLY when stock itself changed on an existing document
-  // (or on creation if initial stock is already 0 or <= threshold)
+  // Enforce product quota on new product creation or reactivation from inactive/deleted state
+  const isActivatingExisting =
+    !this.isNew &&
+    this.isActive &&
+    !this.isDeleted &&
+    (this._originalIsActive === false || this._originalIsDeleted === true);
+
+  if (this.isNew || isActivatingExisting) {
+    await this.constructor.validateQuotaAndPlan({
+      tenantId: this.tenantId,
+      creatorId: this.creatorId,
+      subscription: this._subscriptionContext || {
+        plan: this.planSnapshot,
+        status: SUBSCRIPTION_STATUSES.ACTIVE
+      },
+      productPayload: {
+        variants: this.variants,
+        customization: this.customization
+      },
+      excludeProductId: this._id || null,
+      countMode: 'ACTIVE_NON_DELETED',
+      session: this.$session ? this.$session() : null
+    });
+  }
+
   if (this.isNew) {
     const initEvents = collectProductAndVariantStockEvents({
       docLike: this,
@@ -2136,6 +3225,7 @@ productSchema.pre('save', function () {
         productId: this._id,
         productName: this.name,
         sku: this.sku,
+        plan: this.planSnapshot,
         occurredAt: new Date()
       }
     ]);
@@ -2147,7 +3237,9 @@ productSchema.pre('save', function () {
     'updatedAt',
     'lowStockAlertSent',
     'outOfStockAlertSent',
-    'skuRegistry'
+    'skuRegistry',
+    'planSnapshot',
+    'archivedByPlanDowngrade'
   ]);
   const meaningfulChanges = modifiedPaths.filter(
     (p) => !ignorePaths.has(p) && !p.includes('AlertSent')
@@ -2225,7 +3317,7 @@ productSchema.post('save', async function (doc) {
 });
 
 // --------------------------------------------------
-// 10. Query Update Validation, Normalization & Notifications
+// 10. Query Update Validation, Plan Checks, Normalization & Notifications
 // --------------------------------------------------
 
 async function prepareProductQueryUpdate() {
@@ -2282,7 +3374,7 @@ async function prepareProductQueryUpdate() {
       includeDeleted: Boolean(options.includeDeleted)
     })
     .select(
-      'tenantId creatorId name slug category subcategory description brand tags images imageUrl seo price compareAtPrice stock lowStockThreshold lowStockAlertSent outOfStockAlertSent variants sku isDeleted deletedAt isActive'
+      'tenantId creatorId planSnapshot archivedByPlanDowngrade name slug category subcategory description brand tags images imageUrl customization seo price compareAtPrice stock lowStockThreshold lowStockAlertSent outOfStockAlertSent variants sku isDeleted deletedAt isActive'
     )
     .lean();
 
@@ -2295,6 +3387,13 @@ async function prepareProductQueryUpdate() {
   if (!existing) {
     return;
   }
+
+  const planCtx = options.subscription
+    ? normalizeSubscriptionContext(options.subscription)
+    : normalizeSubscriptionContext({
+        plan: existing.planSnapshot || SUBSCRIPTION_PLANS.FREE,
+        status: SUBSCRIPTION_STATUSES.ACTIVE
+      });
 
   const queryNotifications = [];
   const updatedFields = [];
@@ -2336,7 +3435,11 @@ async function prepareProductQueryUpdate() {
 
   if (updateContainsPath(update, 'tags')) {
     const rawTags = getUpdatedValue(update, 'tags', existing.tags || []);
-    setUpdateValue(update, 'tags', normalizeTagsArray(rawTags));
+    setUpdateValue(
+      update,
+      'tags',
+      normalizeTagsArray(rawTags, planCtx.policy.maxTagsPerProduct)
+    );
     updatedFields.push('tags');
   }
 
@@ -2356,11 +3459,29 @@ async function prepareProductQueryUpdate() {
     );
     const normalizedMedia = normalizeImagesAndPrimary(
       nextImages,
-      nextImageUrl
+      nextImageUrl,
+      planCtx.policy.maxImagesPerProduct
     );
     setUpdateValue(update, 'images', normalizedMedia.images);
     setUpdateValue(update, 'imageUrl', normalizedMedia.imageUrl);
     updatedFields.push('images', 'imageUrl');
+  }
+
+  if (updateContainsPath(update, 'customization')) {
+    const rawCustomization = getUpdatedValue(
+      update,
+      'customization',
+      existing.customization || {}
+    );
+    setUpdateValue(
+      update,
+      'customization',
+      normalizeCustomizationConfig(
+        rawCustomization,
+        options.subscription ? planCtx : null
+      )
+    );
+    updatedFields.push('customization');
   }
 
   if (
@@ -2445,6 +3566,21 @@ async function prepareProductQueryUpdate() {
       ? Boolean(getUpdatedValue(update, 'isActive', existing.isActive))
       : Boolean(existing.isActive);
 
+  if (!nextDeleted && existing.isActive === false && nextActive === true) {
+    await this.model.validateQuotaAndPlan({
+      tenantId: existing.tenantId,
+      creatorId: existing.creatorId,
+      subscription: options.subscription || {
+        plan: existing.planSnapshot || SUBSCRIPTION_PLANS.FREE,
+        status: SUBSCRIPTION_STATUSES.ACTIVE
+      },
+      excludeProductId: existing._id,
+      countMode: 'ACTIVE_NON_DELETED',
+      session: options.session || null
+    });
+    setUpdateValue(update, 'archivedByPlanDowngrade', false);
+  }
+
   if (!nextDeleted && existing.isActive !== nextActive) {
     queryNotifications.push({
       type: nextActive
@@ -2506,7 +3642,8 @@ async function prepareProductQueryUpdate() {
   if (incomingVariants !== null) {
     const normalized = normalizeAndValidateVariants(
       incomingVariants,
-      newPrice
+      newPrice,
+      options.subscription ? planCtx : null
     );
 
     normalizedVariantsForStock = normalized.normalizedVariants;
@@ -2537,7 +3674,6 @@ async function prepareProductQueryUpdate() {
     );
   }
 
-  // Evaluate stock notifications ONLY when stock or variants actually changed
   const prevVariantsMap = new Map(
     (existing.variants || []).map((v) => [
       v._id ? String(v._id) : v.sku,
