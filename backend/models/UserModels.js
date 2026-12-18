@@ -15,7 +15,18 @@ const ibanPattern = /^PK\d{2}[A-Z0-9]{4,30}$/;
 
 const SUBSCRIPTION_PLAN_CODES = ['FREE', 'STARTER', 'PRO', 'ENTERPRISE'];
 const SUBSCRIPTION_STATUSES = ['ACTIVE', 'PENDING', 'EXPIRED', 'SUSPENDED', 'CANCELLED'];
-const SUBSCRIPTION_PAYMENT_METHODS = ['FREE', 'STRIPE', 'JAZZCASH', 'EASYPAISA', 'BANK_TRANSFER', 'COD', 'MANUAL'];
+const SUBSCRIPTION_PAYMENT_METHODS = [
+  'FREE',
+  'STRIPE',
+  'CARD',
+  'JAZZCASH',
+  'EASYPAISA',
+  'BANK_TRANSFER',
+  'COD',
+  'MANUAL',
+  'SYSTEM',
+  'ADMIN_GRANT'
+];
 
 // Subscription plan policies (prices in minor units / paisa for PKR)
 const SUBSCRIPTION_PLANS = {
@@ -69,10 +80,86 @@ const NOTIFICATION_TYPES = [
   'SUBSCRIPTION_RENEWED',
   'SUBSCRIPTION_CHANGED',
   'PAYOUT_METHOD_CHANGED',
-  'PROFILE_CHANGED'
+  'PROFILE_CHANGED',
+  'SYSTEM',
+  'PAYMENT_ALERT',
+  'ORDER_ALERT',
+  'PAYOUT_ALERT',
+  'REFUND_ALERT',
+  'SUBSCRIPTION_ALERT',
+  'LOW_STOCK_ALERT',
+  'OUT_OF_STOCK_ALERT',
+  'ACCOUNT_VERIFICATION_ALERT',
+  'ACCOUNT_SUSPENSION_ALERT',
+  'SECURITY_ALERT',
+  'WEBHOOK_FAILURE_ALERT',
+  'DATABASE_CONNECTION_ALERT',
+  'TRANSACTION_FAILURE_ALERT'
 ];
 
-const RECIPIENT_ROLES = ['CREATOR', 'CUSTOMER', 'ADMIN', 'SUPER_ADMIN'];
+const CANONICAL_CREATOR_ROLES = Object.freeze(['CREATOR', 'ADMIN', 'SUPER_ADMIN']);
+const RECIPIENT_ROLES = ['CREATOR', 'CUSTOMER', 'ADMIN', 'SUPER_ADMIN', 'SYSTEM'];
+
+const ROLE_ALIAS_TO_CANONICAL = Object.freeze({
+  creator: 'CREATOR',
+  customer: 'CUSTOMER',
+  admin: 'ADMIN',
+  superadmin: 'SUPER_ADMIN',
+  super_admin: 'SUPER_ADMIN',
+  'super-admin': 'SUPER_ADMIN',
+  system: 'SYSTEM'
+});
+
+const CANONICAL_TO_AUDIT_ROLE = Object.freeze({
+  CREATOR: 'Creator',
+  CUSTOMER: 'Customer',
+  ADMIN: 'Admin',
+  SUPER_ADMIN: 'SuperAdmin',
+  SYSTEM: 'System'
+});
+
+const CANONICAL_TO_LEGACY_QUERY_ALIASES = Object.freeze({
+  CREATOR: ['CREATOR', 'Creator'],
+  CUSTOMER: ['CUSTOMER', 'Customer'],
+  ADMIN: ['ADMIN', 'Admin'],
+  SUPER_ADMIN: ['SUPER_ADMIN', 'SuperAdmin'],
+  SYSTEM: ['SYSTEM', 'System']
+});
+
+function normalizeRole(value) {
+  if (typeof value !== 'string') return '';
+  const cleaned = value
+    .replace(/[\u0000-\u001F\u007F-\u009F]/g, '')
+    .trim()
+    .toLowerCase();
+  return ROLE_ALIAS_TO_CANONICAL[cleaned] || '';
+}
+
+function normalizeCreatorRole(value) {
+  const canonical = normalizeRole(value);
+  return CANONICAL_CREATOR_ROLES.includes(canonical) ? canonical : '';
+}
+
+function toAuditActorRole(value) {
+  const canonical = normalizeRole(value);
+  return CANONICAL_TO_AUDIT_ROLE[canonical] || '';
+}
+
+function expandRoleQueryValues(roles) {
+  const list = Array.isArray(roles) ? roles : [roles];
+  const expanded = new Set();
+  for (const item of list) {
+    const canonical = normalizeRole(item);
+    if (canonical && CANONICAL_TO_LEGACY_QUERY_ALIASES[canonical]) {
+      for (const alias of CANONICAL_TO_LEGACY_QUERY_ALIASES[canonical]) {
+        expanded.add(alias);
+      }
+    } else if (typeof item === 'string' && item.trim()) {
+      expanded.add(item.trim());
+    }
+  }
+  return Array.from(expanded);
+}
 
 const CREATOR_PROTECTED_FIELDS = [
   'role',
@@ -85,6 +172,9 @@ const CREATOR_PROTECTED_FIELDS = [
   'refundHoldBalance',
   'platformAdjustmentBalance',
   'refreshTokenJti',
+  'resetPasswordTokenHash',
+  'resetPasswordExpiresAt',
+  'otpCooldownUntil',
   'isDeleted',
   'deletedAt',
   'subscription',
@@ -92,14 +182,18 @@ const CREATOR_PROTECTED_FIELDS = [
 ];
 
 const CUSTOMER_PROTECTED_FIELDS = [
+  'role',
   'accountStatus',
   'tokenVersion',
   'refreshTokenJti',
+  'resetPasswordTokenHash',
+  'resetPasswordExpiresAt',
+  'otpCooldownUntil',
   'isDeleted',
   'deletedAt'
 ];
 
-const CUSTOMER_IMMUTABLE_PROFILE_FIELDS = ['email', 'passwordHash', 'tenantId'];
+const CUSTOMER_IMMUTABLE_PROFILE_FIELDS = ['email', 'passwordHash', 'tenantId', 'role'];
 const CREATOR_IMMUTABLE_PROFILE_FIELDS = ['email', 'passwordHash', 'tenantId', 'storeSlug', 'role'];
 
 // --------------------------------------------------
@@ -488,25 +582,46 @@ function normalizeBillingHistory(entries) {
   if (!Array.isArray(entries)) return [];
   return entries
     .filter((item) => item && typeof item === 'object')
-    .map((item) => ({
-      planCode: SUBSCRIPTION_PLAN_CODES.includes(
-        stripControlCharacters(item.planCode || '').toUpperCase()
-      )
-        ? stripControlCharacters(item.planCode).toUpperCase()
-        : 'FREE',
-      amountMinor: isSafeInteger(item.amountMinor) ? Math.max(0, item.amountMinor) : 0,
-      currency: stripControlCharacters(item.currency || 'PKR').toUpperCase() || 'PKR',
-      paymentMethod: normalizePaymentMethod(item.paymentMethod, 'MANUAL'),
-      paymentReference: stripControlCharacters(item.paymentReference || ''),
-      status: ['PAID', 'PENDING', 'FAILED', 'REFUNDED'].includes(
-        stripControlCharacters(item.status || '').toUpperCase()
-      )
-        ? stripControlCharacters(item.status).toUpperCase()
-        : 'PAID',
-      paidAt: item.paidAt ? new Date(item.paidAt) : new Date(),
-      recordedBy: item.recordedBy || null,
-      note: stripControlCharacters(item.note || '').slice(0, 240)
-    }));
+    .map((item) => {
+      const normalizedStatus = stripControlCharacters(item.status || '').toUpperCase();
+      const amountMinor = isSafeInteger(item.amountMinor)
+        ? Math.max(0, item.amountMinor)
+        : isSafeInteger(item.amount)
+          ? Math.max(0, item.amount)
+          : 0;
+      return {
+        planCode: SUBSCRIPTION_PLAN_CODES.includes(
+          stripControlCharacters(item.planCode || '').toUpperCase()
+        )
+          ? stripControlCharacters(item.planCode).toUpperCase()
+          : 'FREE',
+        actionType: stripControlCharacters(item.actionType || '').slice(0, 40),
+        amountMinor,
+        ...(typeof item.amount === 'number' && Number.isFinite(item.amount)
+          ? { amount: item.amount }
+          : {}),
+        currency: stripControlCharacters(item.currency || 'PKR').toUpperCase() || 'PKR',
+        paymentMethod: normalizePaymentMethod(item.paymentMethod, 'MANUAL'),
+        paymentReference: stripControlCharacters(item.paymentReference || ''),
+        status: ['PAID', 'PENDING', 'PROCESSING', 'FAILED', 'REFUNDED'].includes(normalizedStatus)
+          ? normalizedStatus
+          : 'PAID',
+        paidAt: item.paidAt
+          ? new Date(item.paidAt)
+          : item.activatedAt
+            ? new Date(item.activatedAt)
+            : item.recordedAt
+              ? new Date(item.recordedAt)
+              : new Date(),
+        recordedAt: item.recordedAt ? new Date(item.recordedAt) : null,
+        activatedAt: item.activatedAt ? new Date(item.activatedAt) : null,
+        expiresAt: item.expiresAt ? new Date(item.expiresAt) : null,
+        failedAt: item.failedAt ? new Date(item.failedAt) : null,
+        failureReason: stripControlCharacters(item.failureReason || '').slice(0, 240),
+        recordedBy: item.recordedBy || null,
+        note: stripControlCharacters(item.note || '').slice(0, 240)
+      };
+    });
 }
 
 function normalizeRenewalHistory(entries) {
@@ -559,7 +674,7 @@ function normalizePlanChangeHistory(entries) {
       paymentReference: stripControlCharacters(item.paymentReference || ''),
       changedAt: item.changedAt ? new Date(item.changedAt) : new Date(),
       changedBy: item.changedBy || null,
-      actorRole: RECIPIENT_ROLES.includes(item.actorRole) ? item.actorRole : 'CREATOR'
+      actorRole: normalizeRole(item.actorRole) || 'CREATOR'
     }));
 }
 
@@ -579,7 +694,8 @@ function normalizeCreatorSubscription(sub, now = new Date()) {
       ? current.durationDays
       : planConfig.durationDays;
 
-  const paymentReference = stripControlCharacters(current.paymentReference || '');
+  const lastPaymentIntentId = stripControlCharacters(current.lastPaymentIntentId || '');
+  const paymentReference = stripControlCharacters(current.paymentReference || lastPaymentIntentId || '');
   const lastPaymentMethod = normalizePaymentMethod(
     current.lastPaymentMethod,
     planCode === 'FREE' ? 'FREE' : 'MANUAL'
@@ -607,7 +723,11 @@ function normalizeCreatorSubscription(sub, now = new Date()) {
     : null;
   const pendingRequestedAt = current.pendingRequestedAt
     ? new Date(current.pendingRequestedAt)
-    : null;
+    : current.pendingUpdatedAt
+      ? new Date(current.pendingUpdatedAt)
+      : null;
+  const pendingActionType = stripControlCharacters(current.pendingActionType || '').slice(0, 40);
+  const pendingUpdatedAt = current.pendingUpdatedAt ? new Date(current.pendingUpdatedAt) : null;
 
   const activeProductCount = isSafeInteger(current.activeProductCount)
     ? Math.max(0, current.activeProductCount)
@@ -628,28 +748,57 @@ function normalizeCreatorSubscription(sub, now = new Date()) {
     ? new Date(current.expiryNotifiedAt)
     : null;
 
+  const lastRenewedAt = current.lastRenewedAt
+    ? new Date(current.lastRenewedAt)
+    : current.renewedAt
+      ? new Date(current.renewedAt)
+      : null;
+  const renewedAt = current.renewedAt ? new Date(current.renewedAt) : lastRenewedAt;
+  const lastActionType = stripControlCharacters(current.lastActionType || '').slice(0, 40);
+  const lastPaymentStatus = stripControlCharacters(current.lastPaymentStatus || '').slice(0, 40);
+  const lastPaymentFailureReason = stripControlCharacters(
+    current.lastPaymentFailureReason || ''
+  ).slice(0, 240);
+  const rawExpiredFromPlan = stripControlCharacters(current.expiredFromPlanCode || '').toUpperCase();
+  const expiredFromPlanCode = SUBSCRIPTION_PLAN_CODES.includes(rawExpiredFromPlan)
+    ? rawExpiredFromPlan
+    : null;
+  const expiredAt = current.expiredAt ? new Date(current.expiredAt) : null;
+
   if (planCode === 'FREE') {
     return {
       planCode: 'FREE',
-      status: status === 'SUSPENDED' || status === 'CANCELLED' ? status : 'ACTIVE',
+      status:
+        status === 'SUSPENDED' || status === 'CANCELLED' || status === 'EXPIRED'
+          ? status
+          : 'ACTIVE',
       startedAt,
       expiresAt: null,
       durationDays: null,
       autoRenew: false,
       paymentReference: paymentReference || 'FREE-TIER',
+      lastPaymentIntentId: lastPaymentIntentId || paymentReference || '',
       lastPaymentMethod: 'FREE',
+      lastPaymentStatus: lastPaymentStatus || 'FREE',
+      lastPaymentFailureReason,
+      lastActionType,
       paymentVerified: true,
       paymentVerifiedAt: paymentVerifiedAt || startedAt,
       paymentVerifiedBy,
       pendingPlanCode,
       pendingPlanStatus,
+      pendingActionType,
       pendingPaymentReference,
       pendingPaymentMethod,
       pendingRequestedAt,
+      pendingUpdatedAt,
       maxProducts,
       activeProductCount,
       permissions: buildPlanPermissionsSnapshot(SUBSCRIPTION_PLANS.FREE, permissions),
-      lastRenewedAt: current.lastRenewedAt ? new Date(current.lastRenewedAt) : null,
+      lastRenewedAt,
+      renewedAt,
+      expiredFromPlanCode,
+      expiredAt,
       expiryNotifiedAt,
       billingHistory,
       renewalHistory,
@@ -705,19 +854,28 @@ function normalizeCreatorSubscription(sub, now = new Date()) {
         durationDays: effectiveDuration,
         autoRenew: true,
         paymentReference,
+        lastPaymentIntentId: lastPaymentIntentId || paymentReference,
         lastPaymentMethod,
+        lastPaymentStatus: lastPaymentStatus || 'PAID',
+        lastPaymentFailureReason: '',
+        lastActionType: 'RENEWAL',
         paymentVerified: true,
         paymentVerifiedAt: paymentVerifiedAt || renewedStart,
         paymentVerifiedBy,
         pendingPlanCode,
         pendingPlanStatus,
+        pendingActionType,
         pendingPaymentReference,
         pendingPaymentMethod,
         pendingRequestedAt,
+        pendingUpdatedAt,
         maxProducts,
         activeProductCount,
         permissions,
         lastRenewedAt: renewedStart,
+        renewedAt: renewedStart,
+        expiredFromPlanCode,
+        expiredAt,
         expiryNotifiedAt: null,
         billingHistory: [...billingHistory, nextBillingEntry],
         renewalHistory: [...renewalHistory, nextRenewalEntry],
@@ -738,19 +896,28 @@ function normalizeCreatorSubscription(sub, now = new Date()) {
     durationDays,
     autoRenew,
     paymentReference,
+    lastPaymentIntentId: lastPaymentIntentId || paymentReference,
     lastPaymentMethod,
+    lastPaymentStatus,
+    lastPaymentFailureReason,
+    lastActionType,
     paymentVerified,
     paymentVerifiedAt,
     paymentVerifiedBy,
     pendingPlanCode,
     pendingPlanStatus,
+    pendingActionType,
     pendingPaymentReference,
     pendingPaymentMethod,
     pendingRequestedAt,
+    pendingUpdatedAt,
     maxProducts,
     activeProductCount,
     permissions,
-    lastRenewedAt: current.lastRenewedAt ? new Date(current.lastRenewedAt) : null,
+    lastRenewedAt,
+    renewedAt,
+    expiredFromPlanCode,
+    expiredAt,
     expiryNotifiedAt,
     billingHistory,
     renewalHistory,
@@ -991,27 +1158,50 @@ async function recordSubscriptionAudit({
   const normalizedTenant = normalizeTenantId(tenantId);
   if (mongoose.models.AuditLog) {
     const AuditLogModel = mongoose.model('AuditLog');
+    const resolvedAuditRole = toAuditActorRole(actorRole) || 'System';
+    const resolvedActorId =
+      resolvedAuditRole === 'System' ? actorId || 'SYSTEM' : actorId || creatorId;
+    const resolvedActorModel =
+      resolvedAuditRole === 'System'
+        ? 'SystemActor'
+        : resolvedAuditRole === 'Customer'
+          ? 'Customer'
+          : 'Creator';
+
     try {
       const entry = new AuditLogModel({
         tenantId: normalizedTenant,
-        entityType: 'CREATOR_SUBSCRIPTION',
-        entityId: creatorId,
+        creatorId,
+        actorId: resolvedActorId,
+        actorModel: resolvedActorModel,
+        actorRole: resolvedAuditRole,
         action,
-        actorId: actorId || creatorId,
-        actorRole,
-        reason: stripControlCharacters(reason).slice(0, 300),
+        targetModel: 'Subscription',
+        targetId: creatorId,
         metadata: {
-          fromPlanCode,
-          toPlanCode,
-          paymentReference,
-          paymentMethod,
-          amountMinor,
-          ...metadata
+          reason: stripControlCharacters(reason).slice(0, 300),
+          financial: {
+            amount: isSafeInteger(amountMinor) ? amountMinor : null,
+            currency: 'PKR',
+            referenceId: stripControlCharacters(paymentReference || '').slice(0, 120),
+            provider: stripControlCharacters(paymentMethod || '').slice(0, 60)
+          },
+          extra: {
+            tags: ['subscription'],
+            details: {
+              fromPlanCode,
+              toPlanCode,
+              paymentReference,
+              paymentMethod,
+              amountMinor,
+              ...metadata
+            }
+          }
         }
       });
       return session ? await entry.save({ session }) : await entry.save();
     } catch {
-      // Fall back silently if AuditLog schema requires different field names
+      // Non-blocking if AuditLog cannot be persisted in offline/schema-mismatch contexts
     }
   }
   return null;
@@ -1235,14 +1425,25 @@ const subscriptionBillingEntrySchema = new mongoose.Schema(
       enum: SUBSCRIPTION_PLAN_CODES,
       required: true
     },
+    actionType: {
+      type: String,
+      trim: true,
+      maxlength: 40,
+      default: ''
+    },
     amountMinor: {
       type: Number,
-      required: true,
+      default: 0,
       min: 0,
       validate: {
         validator: isSafeInteger,
         message: 'billingHistory.amountMinor must be a safe integer.'
       }
+    },
+    amount: {
+      type: Number,
+      default: null,
+      min: 0
     },
     currency: {
       type: String,
@@ -1262,12 +1463,34 @@ const subscriptionBillingEntrySchema = new mongoose.Schema(
     },
     status: {
       type: String,
-      enum: ['PAID', 'PENDING', 'FAILED', 'REFUNDED'],
+      enum: ['PAID', 'PENDING', 'PROCESSING', 'FAILED', 'REFUNDED'],
       default: 'PAID'
     },
     paidAt: {
       type: Date,
       default: Date.now
+    },
+    recordedAt: {
+      type: Date,
+      default: null
+    },
+    activatedAt: {
+      type: Date,
+      default: null
+    },
+    expiresAt: {
+      type: Date,
+      default: null
+    },
+    failedAt: {
+      type: Date,
+      default: null
+    },
+    failureReason: {
+      type: String,
+      trim: true,
+      maxlength: 240,
+      default: ''
     },
     recordedBy: {
       type: mongoose.Schema.Types.ObjectId,
@@ -1441,10 +1664,34 @@ const creatorSubscriptionSchema = new mongoose.Schema(
       maxlength: 120,
       default: 'FREE-TIER'
     },
+    lastPaymentIntentId: {
+      type: String,
+      trim: true,
+      maxlength: 120,
+      default: ''
+    },
     lastPaymentMethod: {
       type: String,
       enum: SUBSCRIPTION_PAYMENT_METHODS,
       default: 'FREE'
+    },
+    lastPaymentStatus: {
+      type: String,
+      trim: true,
+      maxlength: 40,
+      default: ''
+    },
+    lastPaymentFailureReason: {
+      type: String,
+      trim: true,
+      maxlength: 240,
+      default: ''
+    },
+    lastActionType: {
+      type: String,
+      trim: true,
+      maxlength: 40,
+      default: ''
     },
     paymentVerified: {
       type: Boolean,
@@ -1468,6 +1715,12 @@ const creatorSubscriptionSchema = new mongoose.Schema(
       enum: ['NONE', 'PENDING', 'APPROVED', 'REJECTED', 'CANCELLED'],
       default: 'NONE'
     },
+    pendingActionType: {
+      type: String,
+      trim: true,
+      maxlength: 40,
+      default: ''
+    },
     pendingPaymentReference: {
       type: String,
       trim: true,
@@ -1480,6 +1733,10 @@ const creatorSubscriptionSchema = new mongoose.Schema(
       default: null
     },
     pendingRequestedAt: {
+      type: Date,
+      default: null
+    },
+    pendingUpdatedAt: {
       type: Date,
       default: null
     },
@@ -1505,6 +1762,19 @@ const creatorSubscriptionSchema = new mongoose.Schema(
       default: () => ({})
     },
     lastRenewedAt: {
+      type: Date,
+      default: null
+    },
+    renewedAt: {
+      type: Date,
+      default: null
+    },
+    expiredFromPlanCode: {
+      type: String,
+      enum: [...SUBSCRIPTION_PLAN_CODES, null],
+      default: null
+    },
+    expiredAt: {
       type: Date,
       default: null
     },
@@ -1707,7 +1977,8 @@ const creatorSchema = new mongoose.Schema(
     role: {
       type: String,
       enum: ['CREATOR', 'ADMIN', 'SUPER_ADMIN'],
-      default: 'CREATOR'
+      default: 'CREATOR',
+      set: (val) => normalizeCreatorRole(val) || val
     },
     accountStatus: {
       type: String,
@@ -1795,6 +2066,21 @@ const creatorSchema = new mongoose.Schema(
       default: null,
       select: false
     },
+    resetPasswordTokenHash: {
+      type: String,
+      default: null,
+      select: false
+    },
+    resetPasswordExpiresAt: {
+      type: Date,
+      default: null,
+      select: false
+    },
+    otpCooldownUntil: {
+      type: Date,
+      default: null,
+      select: false
+    },
     lastLoginAt: {
       type: Date,
       default: null
@@ -1868,6 +2154,12 @@ const customerSchema = new mongoose.Schema(
         message: 'passwordHash must be a valid bcrypt hash.'
       }
     },
+    role: {
+      type: String,
+      enum: ['CUSTOMER'],
+      default: 'CUSTOMER',
+      set: (val) => (normalizeRole(val) === 'CUSTOMER' ? 'CUSTOMER' : val)
+    },
     addresses: {
       type: [customerAddressSchema],
       default: [],
@@ -1899,6 +2191,21 @@ const customerSchema = new mongoose.Schema(
     },
     refreshTokenJti: {
       type: String,
+      default: null,
+      select: false
+    },
+    resetPasswordTokenHash: {
+      type: String,
+      default: null,
+      select: false
+    },
+    resetPasswordExpiresAt: {
+      type: Date,
+      default: null,
+      select: false
+    },
+    otpCooldownUntil: {
+      type: Date,
       default: null,
       select: false
     },
@@ -1938,17 +2245,50 @@ const notificationSchema = new mongoose.Schema(
     },
     recipientId: {
       type: mongoose.Schema.Types.ObjectId,
-      required: true
+      default: null,
+      required: function () {
+        return normalizeRole(this.recipientRole) !== 'SYSTEM';
+      }
     },
     recipientRole: {
       type: String,
       enum: RECIPIENT_ROLES,
-      required: true
+      required: true,
+      set: (val) => normalizeRole(val) || val
+    },
+    recipientModel: {
+      type: String,
+      enum: ['Creator', 'Customer', 'System', null],
+      default: null
+    },
+    creatorId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Creator',
+      default: null
     },
     type: {
       type: String,
       enum: NOTIFICATION_TYPES,
-      required: true
+      required: true,
+      default: function () {
+        return this.category || 'SYSTEM';
+      }
+    },
+    category: {
+      type: String,
+      trim: true,
+      uppercase: true,
+      maxlength: 64,
+      default: function () {
+        return this.type || 'SYSTEM';
+      }
+    },
+    severity: {
+      type: String,
+      trim: true,
+      uppercase: true,
+      enum: ['INFO', 'WARNING', 'HIGH', 'CRITICAL'],
+      default: 'INFO'
     },
     title: {
       type: String,
@@ -1964,6 +2304,12 @@ const notificationSchema = new mongoose.Schema(
       minlength: 2,
       maxlength: 1000
     },
+    dedupKey: {
+      type: String,
+      trim: true,
+      maxlength: 240,
+      default: ''
+    },
     metadata: {
       type: mongoose.Schema.Types.Mixed,
       default: {}
@@ -1973,6 +2319,10 @@ const notificationSchema = new mongoose.Schema(
       default: false
     },
     readAt: {
+      type: Date,
+      default: null
+    },
+    expiresAt: {
       type: Date,
       default: null
     }
@@ -2086,6 +2436,13 @@ customerSchema.pre('save', async function () {
 
 notificationSchema.pre('validate', async function () {
   this.tenantId = normalizeTenantId(this.tenantId || 'default-tenant');
+  this.recipientRole = normalizeRole(this.recipientRole) || this.recipientRole;
+  if (!this.type && this.category) {
+    this.type = stripControlCharacters(this.category).toUpperCase();
+  }
+  if (!this.category && this.type) {
+    this.category = stripControlCharacters(this.type).toUpperCase();
+  }
   this.title = stripControlCharacters(this.title || '');
   this.message = stripControlCharacters(this.message || '');
   if (this.isRead && !this.readAt) {
@@ -2197,7 +2554,7 @@ customerSchema.pre('updateMany', async function () {
 
 async function createNotification({
   tenantId = 'default-tenant',
-  recipientId,
+  recipientId = null,
   recipientRole,
   type,
   title,
@@ -2205,11 +2562,15 @@ async function createNotification({
   metadata = {},
   session = null
 }) {
-  if (!recipientId || !mongoose.Types.ObjectId.isValid(String(recipientId))) {
-    throw new Error('Valid recipientId is required for notification.');
-  }
-  if (!RECIPIENT_ROLES.includes(recipientRole)) {
+  const canonicalRole = normalizeRole(recipientRole);
+  if (!canonicalRole || !RECIPIENT_ROLES.includes(canonicalRole)) {
     throw new Error(`Invalid recipientRole: ${recipientRole}`);
+  }
+  if (
+    canonicalRole !== 'SYSTEM' &&
+    (!recipientId || !mongoose.Types.ObjectId.isValid(String(recipientId)))
+  ) {
+    throw new Error('Valid recipientId is required for notification.');
   }
   if (!NOTIFICATION_TYPES.includes(type)) {
     throw new Error(`Invalid notification type: ${type}`);
@@ -2218,9 +2579,10 @@ async function createNotification({
   const NotificationModel = mongoose.model('Notification');
   const doc = new NotificationModel({
     tenantId: normalizeTenantId(tenantId),
-    recipientId,
-    recipientRole,
+    recipientId: recipientId || null,
+    recipientRole: canonicalRole,
     type,
+    category: type,
     title,
     message,
     metadata
@@ -2241,7 +2603,7 @@ async function notifyAdminsAndSuperAdmins({
   const normalizedTenant = normalizeTenantId(tenantId);
   const query = CreatorModel.find({
     tenantId: normalizedTenant,
-    role: { $in: ['ADMIN', 'SUPER_ADMIN'] },
+    role: { $in: expandRoleQueryValues(['ADMIN', 'SUPER_ADMIN']) },
     isDeleted: false,
     accountStatus: 'Active'
   }).select('_id role');
@@ -2254,7 +2616,7 @@ async function notifyAdminsAndSuperAdmins({
     const n = await createNotification({
       tenantId: normalizedTenant,
       recipientId: admin._id,
-      recipientRole: admin.role,
+      recipientRole: normalizeCreatorRole(admin.role) || 'ADMIN',
       type,
       title,
       message,
@@ -2278,7 +2640,8 @@ async function markNotificationAsRead({
   if (!actorId || !mongoose.Types.ObjectId.isValid(String(actorId))) {
     throw new Error('Valid actorId is required.');
   }
-  if (!RECIPIENT_ROLES.includes(actorRole)) {
+  const canonicalActorRole = normalizeRole(actorRole);
+  if (!canonicalActorRole || !RECIPIENT_ROLES.includes(canonicalActorRole)) {
     throw new Error('Invalid actorRole.');
   }
 
@@ -2294,9 +2657,9 @@ async function markNotificationAsRead({
 
   const isOwner =
     String(notification.recipientId) === String(actorId) &&
-    notification.recipientRole === actorRole;
+    normalizeRole(notification.recipientRole) === canonicalActorRole;
 
-  if (!isOwner && actorRole !== 'SUPER_ADMIN') {
+  if (!isOwner && canonicalActorRole !== 'SUPER_ADMIN') {
     throw new Error('Access denied: notification does not belong to this recipient.');
   }
 
@@ -2318,10 +2681,11 @@ async function getUnreadNotificationsCount({
     throw new Error('Valid recipientId is required.');
   }
   const NotificationModel = mongoose.model('Notification');
+  const roleFilter = expandRoleQueryValues(recipientRole);
   return NotificationModel.countDocuments({
     tenantId: normalizeTenantId(tenantId),
     recipientId,
-    recipientRole,
+    recipientRole: roleFilter.length > 0 ? { $in: roleFilter } : recipientRole,
     isRead: false
   });
 }
@@ -2683,7 +3047,8 @@ async function setCreatorAccountStatus({
   if (!['Pending', 'Active', 'Suspended', 'Banned'].includes(nextStatus)) {
     throw new Error(`Invalid creator status: ${nextStatus}`);
   }
-  if (!['ADMIN', 'SUPER_ADMIN'].includes(actorRole)) {
+  const canonicalActorRole = normalizeCreatorRole(actorRole);
+  if (!['ADMIN', 'SUPER_ADMIN'].includes(canonicalActorRole)) {
     throw new Error('Only ADMIN or SUPER_ADMIN can change creator status.');
   }
 
@@ -2744,7 +3109,8 @@ async function verifyCreatorAccount({
   actorRole = 'ADMIN',
   session = null
 }) {
-  if (!['ADMIN', 'SUPER_ADMIN'].includes(actorRole)) {
+  const canonicalActorRole = normalizeCreatorRole(actorRole);
+  if (!['ADMIN', 'SUPER_ADMIN'].includes(canonicalActorRole)) {
     throw new Error('Only ADMIN or SUPER_ADMIN can verify a creator.');
   }
 
@@ -2929,11 +3295,12 @@ async function activateOrRenewCreatorSubscription({
     isSafeInteger(amountMinor) && amountMinor >= 0 ? amountMinor : plan.priceMinor;
   const effectiveRef = plan.code === 'FREE' ? 'FREE-TIER' : cleanRef;
 
+  const normalizedActorRole = normalizeRole(actorRole) || 'CREATOR';
   const planOrder = { FREE: 0, STARTER: 1, PRO: 2, ENTERPRISE: 3 };
   const isSamePlan = currentSub.planCode === plan.code;
   const changeType = isRenewal
     ? 'RENEWAL'
-    : actorRole === 'ADMIN' || actorRole === 'SUPER_ADMIN'
+    : normalizedActorRole === 'ADMIN' || normalizedActorRole === 'SUPER_ADMIN'
       ? 'ADMIN_OVERRIDE'
       : isSamePlan
         ? 'INITIAL'
@@ -3381,6 +3748,9 @@ function removeSensitiveUserFields(document, result) {
   delete result.passwordHash;
   delete result.tokenVersion;
   delete result.refreshTokenJti;
+  delete result.resetPasswordTokenHash;
+  delete result.resetPasswordExpiresAt;
+  delete result.otpCooldownUntil;
   delete result.__v;
 
   return result;
@@ -3401,6 +3771,7 @@ creatorSchema.index({ role: 1 });
 
 customerSchema.index({ tenantId: 1, email: 1 }, { unique: true });
 customerSchema.index({ tenantId: 1, accountStatus: 1, isDeleted: 1 });
+customerSchema.index({ role: 1 });
 
 notificationSchema.index({
   tenantId: 1,
@@ -3409,6 +3780,7 @@ notificationSchema.index({
   isRead: 1,
   createdAt: -1
 });
+notificationSchema.index({ expiresAt: 1 });
 
 const Creator =
   mongoose.models.Creator || mongoose.model('Creator', creatorSchema);
@@ -3437,7 +3809,14 @@ module.exports = {
   SUBSCRIPTION_STATUSES,
   SUBSCRIPTION_PAYMENT_METHODS,
   NOTIFICATION_TYPES,
+  CANONICAL_CREATOR_ROLES,
   RECIPIENT_ROLES,
+  ROLE_ALIAS_TO_CANONICAL,
+  CANONICAL_TO_AUDIT_ROLE,
+  normalizeRole,
+  normalizeCreatorRole,
+  toAuditActorRole,
+  expandRoleQueryValues,
   pkMobilePattern,
   internationalPhonePattern,
   emailPattern,

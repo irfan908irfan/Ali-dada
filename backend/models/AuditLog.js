@@ -11,6 +11,15 @@ const DEFAULT_TENANT_ID = 'default-tenant';
 
 const ALLOWED_ACTOR_MODELS = ['Creator', 'Customer', 'SystemActor'];
 const ALLOWED_ACTOR_ROLES = ['Creator', 'Admin', 'SuperAdmin', 'Customer', 'System'];
+const ACTOR_ROLE_ALIAS_MAP = Object.freeze({
+  creator: 'Creator',
+  customer: 'Customer',
+  admin: 'Admin',
+  superadmin: 'SuperAdmin',
+  super_admin: 'SuperAdmin',
+  'super-admin': 'SuperAdmin',
+  system: 'System'
+});
 
 // Includes 'Payout' so payout targetId & history remain linked to Payout instead of falling back to 'System'
 const ALLOWED_TARGET_MODELS = [
@@ -285,6 +294,14 @@ function sanitizeDetails(input, depth = 0, seen = new WeakSet()) {
   return '[UnsupportedObject]';
 }
 
+function normalizeActorRole(value) {
+  if (typeof value !== 'string') {
+    return '';
+  }
+  const cleaned = stripControlChars(value).toLowerCase();
+  return ACTOR_ROLE_ALIAS_MAP[cleaned] || '';
+}
+
 function normalizeTargetModel(value) {
   if (typeof value !== 'string') {
     return '';
@@ -337,6 +354,11 @@ function normalizeCreatorScope(doc) {
 }
 
 function normalizeActorFields(doc) {
+  const normalizedRole = normalizeActorRole(doc.actorRole);
+  if (normalizedRole) {
+    doc.actorRole = normalizedRole;
+  }
+
   if (doc.actorRole === 'System' || doc.actorId === 'SYSTEM') {
     doc.actorRole = 'System';
     doc.actorId = doc.actorId || 'SYSTEM';
@@ -906,6 +928,7 @@ const auditLogSchema = new mongoose.Schema(
       required: true,
       trim: true,
       enum: ALLOWED_ACTOR_ROLES,
+      set: (value) => normalizeActorRole(value) || value,
       default: 'Creator'
     },
     action: {
@@ -1038,8 +1061,11 @@ auditLogSchema.statics.searchLogs = async function (filters = {}, options = {}) 
     query.actorId = filters.actorId;
   }
 
-  if (filters.actorRole && ALLOWED_ACTOR_ROLES.includes(filters.actorRole)) {
-    query.actorRole = filters.actorRole;
+  if (filters.actorRole) {
+    const normalizedFilterRole = normalizeActorRole(filters.actorRole);
+    if (normalizedFilterRole && ALLOWED_ACTOR_ROLES.includes(normalizedFilterRole)) {
+      query.actorRole = normalizedFilterRole;
+    }
   }
 
   if (filters.targetModel) {
@@ -1413,11 +1439,13 @@ async function recordSubscriptionRefundAudit(data = {}, options = {}) {
 
 module.exports = {
   AuditLog,
+  ALLOWED_ACTOR_ROLES,
   ALLOWED_TARGET_MODELS,
   ALLOWED_RETENTION_CATEGORIES,
   ALLOWED_SEVERITIES,
   SUBSCRIPTION_AUDIT_ACTIONS,
   auditNotificationBus,
+  normalizeActorRole,
   sanitizeDetails,
   recordAuditLog,
   recordSubscriptionActivatedAudit,

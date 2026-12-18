@@ -288,6 +288,7 @@ const PROTECTED_BULK_UPDATE_FIELDS = new Set([
   'paymentStatus',
   'payoutStatus',
   'refundAmount',
+  'refundReferences',
   'clawbackAmount',
   'clawbackSettledAmount',
   'statusHistory',
@@ -1100,6 +1101,20 @@ const couponRedemptionLogSchema = new Schema(
 couponRedemptionLogSchema.index({ tenantId: 1, couponId: 1, customerId: 1, status: 1 });
 couponRedemptionLogSchema.index({ tenantId: 1, couponId: 1, orderId: 1 }, { unique: true });
 
+function attachFinancialDeleteProtection(schema, modelLabel) {
+  function blockPhysicalDelete() {
+    throw new DomainInvariantError(
+      `${modelLabel} records are immutable financial records and cannot be physically deleted.`,
+      'FINANCIAL_DELETE_FORBIDDEN',
+      403
+    );
+  }
+  schema.pre('deleteOne', { document: true, query: true }, blockPhysicalDelete);
+  schema.pre(['deleteMany', 'findOneAndDelete', 'bulkWrite'], blockPhysicalDelete);
+}
+
+attachFinancialDeleteProtection(couponRedemptionLogSchema, 'CouponRedemptionLog');
+
 /**
  * 5B. COUPON USER USAGE COUNTER SCHEMA (Atomic Per-User Limit Lock)
  */
@@ -1253,6 +1268,8 @@ settlementLedgerSchema.pre('validate', function onLedgerValidate(next) {
   }
   return next();
 });
+
+attachFinancialDeleteProtection(settlementLedgerSchema, 'SettlementLedger');
 
 settlementLedgerSchema.statics.appendEntry = async function appendEntry({
   tenantId = 'default-tenant',
@@ -1483,6 +1500,8 @@ paymentWebhookLogSchema.pre('validate', function onWebhookLogValidate(next) {
   }
   return next();
 });
+
+attachFinancialDeleteProtection(paymentWebhookLogSchema, 'PaymentWebhookLog');
 
 /**
  * 5E. IDEMPOTENT NOTIFICATION OUTBOX SCHEMA
@@ -1931,6 +1950,8 @@ subscriptionPaymentSchema.pre('validate', function onSubscriptionPaymentValidate
 
   return next();
 });
+
+attachFinancialDeleteProtection(subscriptionPaymentSchema, 'SubscriptionPayment');
 
 /**
  * Helper to write to central AuditLog model when registered in server.js / app context,
@@ -3635,6 +3656,24 @@ const orderSchema = new Schema(
       maxlength: 140,
       default: ''
     },
+    refundReferences: {
+      type: [String],
+      default: []
+    },
+    refundInProgress: {
+      type: Boolean,
+      default: false
+    },
+    refundLockToken: {
+      type: String,
+      trim: true,
+      maxlength: 140,
+      default: ''
+    },
+    refundLockedAt: {
+      type: Date,
+      default: null
+    },
     paymentMethod: {
       type: String,
       enum: PAYMENT_METHODS,
@@ -4543,8 +4582,22 @@ orderSchema.statics.recordRefundAndClawback = async function recordRefundAndClaw
     }
 
     const trimmedRef = String(refundReference).trim();
-    if (order.lastRefundReference && order.lastRefundReference === trimmedRef) {
+    const existingRefundRefs = Array.isArray(order.refundReferences) ? order.refundReferences : [];
+    if (
+      (order.lastRefundReference && order.lastRefundReference === trimmedRef) ||
+      existingRefundRefs.includes(trimmedRef)
+    ) {
       return { order, ledgerEntries: [], idempotentReplay: true };
+    }
+    const existingLedgerRefundQ = LedgerModel.findOne({
+      tenantId: normalizedTenantId,
+      orderId: order._id,
+      idempotencyKey: `refund:${order._id.toString()}:${trimmedRef}:customer-refund`
+    });
+    if (session) existingLedgerRefundQ.session(session);
+    const existingLedgerRefund = await existingLedgerRefundQ;
+    if (existingLedgerRefund) {
+      return { order, ledgerEntries: [existingLedgerRefund], idempotentReplay: true };
     }
 
     const prevOrderStatus = order.orderStatus;
@@ -4582,6 +4635,12 @@ orderSchema.statics.recordRefundAndClawback = async function recordRefundAndClaw
     order.refundAmount = nextRefundTotal;
     order.refundCount = (order.refundCount || 0) + 1;
     order.lastRefundReference = trimmedRef;
+    if (!Array.isArray(order.refundReferences)) {
+      order.refundReferences = [];
+    }
+    if (!order.refundReferences.includes(trimmedRef)) {
+      order.refundReferences.push(trimmedRef);
+    }
 
     if (paymentStatus) {
       order.paymentStatus = paymentStatus;
@@ -5103,6 +5162,8 @@ orderSchema.post('save', function onOrderSave() {
   this.$locals.previousRefundAmount = this.refundAmount || 0;
   this.$locals.previousClawbackAmount = this.clawbackAmount || 0;
 });
+
+attachFinancialDeleteProtection(orderSchema, 'Order');
 
 /**
  * 7. COUPON SCHEMA (with Plan-Based Coupon Access)

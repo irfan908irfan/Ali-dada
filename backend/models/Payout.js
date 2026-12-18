@@ -293,9 +293,12 @@ const payoutSchema = new Schema(
   {
     // Tenant Isolation & Ownership
     tenantId: {
-      type: Schema.Types.ObjectId,
-      ref: 'Tenant',
+      type: String,
       required: [true, 'Tenant ID is required for tenant isolation.'],
+      trim: true,
+      minlength: [1, 'Tenant ID cannot be empty.'],
+      maxlength: [64, 'Tenant ID cannot exceed 64 characters.'],
+      set: normalizeTenantId,
       immutable: true
     },
 
@@ -527,11 +530,15 @@ const payoutSchema = new Schema(
   },
   {
     timestamps: true,
-    versionKey: true,
+    versionKey: '__v',
     toJSON: { virtuals: true },
     toObject: { virtuals: true }
   }
 );
+
+payoutSchema.virtual('amount').get(function () {
+  return this.amountMinor;
+});
 
 // -------------------- Indexes (بغیر کسی ڈپلیکیٹ انڈیکس کے) --------------------
 
@@ -582,6 +589,19 @@ payoutSchema.index(
 );
 
 // -------------------- Plan, Expiry & Restriction Helpers --------------------
+
+function normalizeTenantId(value) {
+  if (value === undefined || value === null) return '';
+  const raw =
+    typeof value === 'object' && typeof value.toHexString === 'function'
+      ? value.toHexString()
+      : String(value);
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '')
+    .slice(0, 64);
+}
 
 function normalizePlan(plan) {
   const normalized = String(plan || 'FREE').trim().toUpperCase();
@@ -758,8 +778,10 @@ function validateReferenceForStatus(status, reference) {
 }
 
 function isValidStatusTransition(currentStatus, nextStatus) {
-  if (currentStatus === nextStatus) return true;
-  if (TERMINAL_PAYOUT_STATUSES.includes(currentStatus)) {
+  const cur = String(currentStatus || '').trim().toUpperCase();
+  const nxt = String(nextStatus || '').trim().toUpperCase();
+  if (cur === nxt) return true;
+  if (TERMINAL_PAYOUT_STATUSES.includes(cur)) {
     return false;
   }
 
@@ -769,14 +791,17 @@ function isValidStatusTransition(currentStatus, nextStatus) {
     PROCESSING: ['PAID', 'FAILED']
   };
 
-  return (allowedTransitions[currentStatus] || []).includes(nextStatus);
+  return (allowedTransitions[cur] || []).includes(nxt);
 }
 
 // -------------------- Pre-Validate & Pre-Save Hooks --------------------
 
 payoutSchema.pre('validate', function () {
-  if (!this.tenantId) {
+  const normalizedTenant = normalizeTenantId(this.tenantId);
+  if (!normalizedTenant) {
     this.invalidate('tenantId', 'Tenant ID is required.');
+  } else {
+    this.tenantId = normalizedTenant;
   }
 
   if (!this.creatorId) {
@@ -918,6 +943,10 @@ payoutSchema.pre('validate', function () {
 });
 
 payoutSchema.pre('save', function () {
+  if (!this.isNew && this.isModified('tenantId')) {
+    throw new Error('tenantId is immutable and cannot be modified.');
+  }
+
   // Account Snapshot Protection: تخلیق کے بعد اکاؤنٹ اسنیپ شاٹ تبدیل نہیں ہو سکتا
   if (!this.isNew && this.accountSnapshotLocked && this.isModified('methodSnapshot')) {
     throw new Error('Account snapshot is locked and cannot be modified after creation.');
@@ -925,7 +954,10 @@ payoutSchema.pre('save', function () {
 
   // Status Transition, Approval & Processing Protection
   if (!this.isNew && this.isModified('status')) {
-    const prevStatus = this.$locals.previousStatus;
+    const rawPrevStatus = this.$locals.previousStatus;
+    const prevStatus = rawPrevStatus
+      ? String(rawPrevStatus).trim().toUpperCase()
+      : null;
     if (prevStatus && !isValidStatusTransition(prevStatus, this.status)) {
       throw new Error(`Invalid payout status transition from ${prevStatus} to ${this.status}.`);
     }
@@ -1013,10 +1045,18 @@ payoutSchema.pre('save', function () {
   }
 });
 
-// ڈائریکٹ query updates (findOneAndUpdate / updateOne) کو اسٹیٹس ٹرانزیشن رولز سے بائی پاس ہونے سے روکنے کے لیے گارڈ
+// ڈائریکٹ query updates (findOneAndUpdate / updateOne) کو اسٹیٹس ٹرانزیشن اور tenantId رولز سے بائی پاس ہونے سے روکنے کے لیے گارڈ
 payoutSchema.pre(['findOneAndUpdate', 'updateOne', 'updateMany'], function () {
   const update = this.getUpdate() || {};
   const setPayload = update.$set || update;
+  const hasTenantMutation =
+    Object.prototype.hasOwnProperty.call(update, 'tenantId') ||
+    (update.$set && Object.prototype.hasOwnProperty.call(update.$set, 'tenantId')) ||
+    (update.$unset && Object.prototype.hasOwnProperty.call(update.$unset, 'tenantId')) ||
+    (update.$rename && Object.prototype.hasOwnProperty.call(update.$rename, 'tenantId'));
+  if (hasTenantMutation) {
+    throw new Error('tenantId is immutable and cannot be modified via query updates.');
+  }
   if (setPayload && Object.prototype.hasOwnProperty.call(setPayload, 'status')) {
     throw new Error(
       'Direct status updates via query are blocked. Load the document and call .save() to enforce state machine, history, and notifications.'
@@ -1028,6 +1068,13 @@ payoutSchema.pre(['findOneAndUpdate', 'updateOne', 'updateMany'], function () {
 payoutSchema.post('init', function () {
   this.$locals.previousStatus = this.status;
 });
+
+function blockPayoutPhysicalDelete() {
+  throw new Error('Financial payout records are immutable and cannot be physically deleted.');
+}
+
+payoutSchema.pre('deleteOne', { document: true, query: true }, blockPayoutPhysicalDelete);
+payoutSchema.pre(['deleteMany', 'findOneAndDelete', 'bulkWrite'], blockPayoutPhysicalDelete);
 
 // -------------------- Instance Methods --------------------
 
@@ -1137,6 +1184,41 @@ payoutSchema.statics.validatePayoutRequestEligibility = function ({
   };
 };
 
+payoutSchema.methods.assertTenantOwnership = function (tenantId, creatorId = null) {
+  const normalizedTenant = normalizeTenantId(tenantId);
+  if (!normalizedTenant) {
+    throw new Error('Valid tenantId is required for payout ownership verification.');
+  }
+  if (normalizeTenantId(this.tenantId) !== normalizedTenant) {
+    throw new Error('Cross-tenant payout access denied.');
+  }
+  if (creatorId && String(this.creatorId) !== String(creatorId)) {
+    throw new Error('Payout creator ownership mismatch.');
+  }
+  return true;
+};
+
+payoutSchema.statics.findByIdForTenant = async function ({
+  payoutId,
+  tenantId,
+  creatorId = null,
+  session = null
+}) {
+  const normalizedTenant = normalizeTenantId(tenantId);
+  if (!normalizedTenant || !payoutId) {
+    throw new Error('Both tenantId and payoutId are required.');
+  }
+  const queryFilter = { _id: payoutId, tenantId: normalizedTenant };
+  if (creatorId) {
+    queryFilter.creatorId = creatorId;
+  }
+  const query = this.findOne(queryFilter);
+  if (session) {
+    query.session(session);
+  }
+  return query;
+};
+
 payoutSchema.statics.getCreatorPayoutHistory = function ({
   tenantId,
   creatorId,
@@ -1144,11 +1226,12 @@ payoutSchema.statics.getCreatorPayoutHistory = function ({
   limit = 20,
   skip = 0
 }) {
-  if (!tenantId || !creatorId) {
+  const normalizedTenant = normalizeTenantId(tenantId);
+  if (!normalizedTenant || !creatorId) {
     throw new Error('Both tenantId and creatorId are required to fetch payout history.');
   }
 
-  const query = { tenantId, creatorId };
+  const query = { tenantId: normalizedTenant, creatorId };
   if (status) {
     query.status = status;
   }
@@ -1160,12 +1243,13 @@ payoutSchema.statics.getCreatorPayoutHistory = function ({
 };
 
 payoutSchema.statics.hasActivePayoutForCreator = async function (tenantId, creatorId) {
-  if (!tenantId || !creatorId) {
+  const normalizedTenant = normalizeTenantId(tenantId);
+  if (!normalizedTenant || !creatorId) {
     throw new Error('Both tenantId and creatorId are required.');
   }
 
   const existing = await this.findOne({
-    tenantId,
+    tenantId: normalizedTenant,
     creatorId,
     status: { $in: ACTIVE_PAYOUT_STATUSES }
   }).select('_id status amountMinor createdAt');

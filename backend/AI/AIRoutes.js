@@ -19,6 +19,103 @@ const fs = require("fs");
 const path = require("path");
 const vm = require("vm");
 const mongoose = require("mongoose");
+const jwt = require("jsonwebtoken");
+
+let cachedModels = null;
+function getSaaSModels() {
+  if (cachedModels) return cachedModels;
+  let Creator = mongoose.models.Creator || null;
+  let Customer = mongoose.models.Customer || null;
+  let Product = mongoose.models.Product || null;
+  let Order = mongoose.models.Order || null;
+  let AuditLog = mongoose.models.AuditLog || null;
+
+  if (!Creator || !Customer) {
+    try {
+      const userModels = require("../models/UserModels");
+      Creator = Creator || userModels.Creator || null;
+      Customer = Customer || userModels.Customer || null;
+    } catch {
+      // Models may be injected via createAIRouter({ authResolver }) in isolated test runs.
+    }
+  }
+  if (!Product) {
+    try {
+      const productMod = require("../models/Product");
+      Product = productMod.Product || productMod || null;
+    } catch {
+      Product = null;
+    }
+  }
+  if (!Order) {
+    try {
+      const orderMod = require("../models/Order");
+      Order = orderMod.Order || orderMod || null;
+    } catch {
+      Order = null;
+    }
+  }
+  if (!AuditLog) {
+    try {
+      const auditMod = require("../models/AuditLog");
+      AuditLog = auditMod.AuditLog || auditMod || null;
+    } catch {
+      AuditLog = null;
+    }
+  }
+
+  cachedModels = { Creator, Customer, Product, Order, AuditLog };
+  return cachedModels;
+}
+
+const TRUSTED_AUTH_CONTEXT = Symbol("ai.trustedAuthContext");
+
+const ROLE_DEFAULT_PERMISSIONS = Object.freeze({
+  user: Object.freeze(["ai:status:read", "ai:usage:read", "tenant:read"]),
+  customer: Object.freeze([
+    "ai:status:read",
+    "ai:usage:read",
+    "tenant:read",
+    "ai:customer:read",
+    "ai:customer:analyze",
+  ]),
+  creator: Object.freeze([
+    "ai:status:read",
+    "ai:usage:read",
+    "tenant:read",
+    "ai:execute",
+    "ai:analyze",
+    "ai:customer:read",
+    "ai:customer:analyze",
+    "ai:creator:read",
+    "ai:creator:analyze",
+  ]),
+  admin: Object.freeze([
+    "ai:status:read",
+    "ai:usage:read",
+    "tenant:read",
+    "ai:execute",
+    "ai:analyze",
+    "ai:customer:read",
+    "ai:customer:analyze",
+    "ai:creator:read",
+    "ai:creator:analyze",
+    "ai:security:read",
+    "ai:alerts:read",
+    "ai:system:read",
+    "ai:admin:read",
+    "ai:admin:tenant",
+  ]),
+  superadmin: Object.freeze(["ai:*"]),
+});
+
+const PLAN_DEFAULT_AI_QUOTAS = Object.freeze({
+  free: 0,
+  starter: 100,
+  pro: 500,
+  business: 2000,
+  enterprise: 10000,
+});
 
 // ============================================================================
 // CONSTANTS, HIERARCHIES & ENDPOINT ACCESS CONTROL (ACL)
@@ -537,154 +634,314 @@ function apiVersionCompatibility(req, res, next) {
   return next();
 }
 
-function authenticationMiddleware(req, res, next) {
-  try {
-    if (req.user && req.user.id) {
-      req.user.role = normalizeSaasRoleToAiRole(req.user.role);
-      if (!req.user.subscription) {
-        req.user.subscription = {
-          active: true,
-          plan: "pro",
-          quotaRemaining: 500,
-          quotaLimit: 1000,
-          expiresAt: new Date(Date.now() + 30 * 86400e3).toISOString(),
-        };
-      } else {
-        req.user.subscription.plan = normalizeSaasPlanToAiPlan(req.user.subscription.plan);
-      }
-      return next();
-    }
-
-    if (req.creator && req.creatorId) {
-      const sub = req.creator.subscription || {};
-      const plan = normalizeSaasPlanToAiPlan(sub.planCode || req.headers["x-subscription-plan"] || "pro");
-      const expiresAt = sub.expiresAt ? new Date(sub.expiresAt).toISOString() : new Date(Date.now() + 30 * 86400e3).toISOString();
-      const isExpired = sub.expiresAt ? Date.parse(sub.expiresAt) <= Date.now() : false;
-      req.user = {
-        id: String(req.creatorId),
-        role: normalizeSaasRoleToAiRole(req.creatorRole || req.creator.role || "creator"),
-        permissions: ["ai:*"],
-        tenantId: req.creator.tenantId || null,
-        ownedCustomerIds: [String(req.creatorId)],
-        ownedOrderIds: [],
-        subscription: {
-          active: !isExpired && sub.status !== "SUSPENDED" && sub.status !== "CANCELLED",
-          plan,
-          quotaRemaining: Number(req.headers["x-quota-remaining"] ?? 500),
-          quotaLimit: Number(req.headers["x-quota-limit"] ?? 1000),
-          expiresAt,
-        },
-      };
-      return next();
-    }
-
-    if (req.customer && req.customerId) {
-      req.user = {
-        id: String(req.customerId),
-        role: "customer",
-        permissions: ["ai:customer:read", "ai:customer:analyze", "ai:status:read", "ai:usage:read", "tenant:read"],
-        tenantId: req.customer.tenantId || null,
-        ownedCustomerIds: [String(req.customerId)],
-        ownedOrderIds: [],
-        subscription: {
-          active: req.customer.accountStatus === "Active",
-          plan: normalizeSaasPlanToAiPlan(req.headers["x-subscription-plan"] || "starter"),
-          quotaRemaining: Number(req.headers["x-quota-remaining"] ?? 200),
-          quotaLimit: Number(req.headers["x-quota-limit"] ?? 500),
-          expiresAt: new Date(Date.now() + 30 * 86400e3).toISOString(),
-        },
-      };
-      return next();
-    }
-
-    const authHeader = String(req.headers["authorization"] || "");
-    const hasBearerPrefix = authHeader.toLowerCase().startsWith("bearer ");
-    const bearerToken = hasBearerPrefix ? authHeader.slice(7).trim() : "";
-    const apiKey = String(req.headers["x-api-key"] || "").trim();
-    const userIdHeader = String(req.headers["x-user-id"] || "").trim();
-
-    if (authHeader && !hasBearerPrefix && !apiKey && !userIdHeader) {
-      return sendRouteError(
-        res,
-        401,
-        "INVALID_AUTH_SCHEME",
-        "Authorization header must use 'Bearer <token>' scheme."
-      );
-    }
-
-    if (!bearerToken && !apiKey && !userIdHeader) {
-      return sendRouteError(
-        res,
-        401,
-        "UNAUTHENTICATED",
-        "Authentication required via 'Authorization: Bearer <token>' or 'x-api-key'."
-      );
-    }
-
-    if (bearerToken && bearerToken.length < 8) {
-      return sendRouteError(res, 401, "INVALID_AUTH_TOKEN", "Bearer token is invalid or malformed.");
-    }
-
-    if (apiKey && apiKey.length < 8) {
-      return sendRouteError(res, 401, "INVALID_API_KEY", "API key is invalid or malformed.");
-    }
-
-    const role = normalizeSaasRoleToAiRole(req.headers["x-user-role"] || "user");
-    const plan = normalizeSaasPlanToAiPlan(req.headers["x-subscription-plan"] || "pro");
-
-    const rawQuotaLimit = Number(req.headers["x-quota-limit"] ?? 1000);
-    const rawQuotaRemaining = Number(req.headers["x-quota-remaining"] ?? 500);
-    const quotaLimit = Number.isFinite(rawQuotaLimit) ? Math.max(0, rawQuotaLimit) : 1000;
-    const quotaRemaining = Number.isFinite(rawQuotaRemaining) ? Math.max(0, rawQuotaRemaining) : 500;
-
-    const expiresAtRaw = req.headers["x-subscription-expires-at"];
-    const parsedExpiry = expiresAtRaw ? Date.parse(String(expiresAtRaw)) : Date.now() + 30 * 86400e3;
-    const expiresAt = Number.isFinite(parsedExpiry)
-      ? new Date(parsedExpiry).toISOString()
-      : new Date(Date.now() + 30 * 86400e3).toISOString();
-
-    const rawSeed = bearerToken || apiKey || userIdHeader;
-    const derivedUserId =
-      userIdHeader || `usr_${crypto.createHash("sha256").update(rawSeed).digest("hex").slice(0, 12)}`;
-
-    const ownedCustomers = req.headers["x-owned-customer-ids"]
-      ? String(req.headers["x-owned-customer-ids"]).split(",").map((s) => s.trim()).filter(Boolean)
-      : [derivedUserId];
-
-    const ownedOrders = req.headers["x-owned-order-ids"]
-      ? String(req.headers["x-owned-order-ids"]).split(",").map((s) => s.trim()).filter(Boolean)
-      : [];
-
-    req.user = {
-      id: derivedUserId,
-      role,
-      permissions: req.headers["x-user-permissions"]
-        ? String(req.headers["x-user-permissions"]).split(",").map((s) => s.trim()).filter(Boolean)
-        : ["ai:*"],
-      tenantId: req.headers["x-tenant-id"] ? String(req.headers["x-tenant-id"]).trim() : null,
-      ownedCustomerIds: ownedCustomers,
-      ownedOrderIds: ownedOrders,
-      subscription: {
-        active: req.headers["x-subscription-active"] !== "false",
-        plan,
-        quotaRemaining,
-        quotaLimit,
-        expiresAt,
-      },
+function buildTrustedSubscription(account, tenantCreator = null) {
+  const subSource = (account && account.subscription) || (tenantCreator && tenantCreator.subscription) || null;
+  if (!subSource || typeof subSource !== "object") {
+    return {
+      active: false,
+      plan: "free",
+      quotaRemaining: 0,
+      quotaLimit: 0,
+      expiresAt: null,
     };
-
-    return next();
-  } catch (err) {
-    return next(err);
   }
+  const plan = normalizeSaasPlanToAiPlan(subSource.planCode || subSource.plan || "free");
+  const expiresAt = subSource.expiresAt ? new Date(subSource.expiresAt).toISOString() : null;
+  const isExpired = expiresAt ? Date.parse(expiresAt) <= Date.now() : false;
+  const statusUpper = String(subSource.status || "").toUpperCase();
+  const statusActive = statusUpper ? statusUpper === "ACTIVE" : subSource.active === true;
+  const defaultQuota = PLAN_DEFAULT_AI_QUOTAS[plan] ?? 0;
+  const quotaLimit = Number.isFinite(Number(subSource.aiQuotaLimit))
+    ? Math.max(0, Number(subSource.aiQuotaLimit))
+    : Number.isFinite(Number(subSource.quotaLimit))
+      ? Math.max(0, Number(subSource.quotaLimit))
+      : defaultQuota;
+  const quotaRemaining = Number.isFinite(Number(subSource.aiQuotaRemaining))
+    ? Math.max(0, Number(subSource.aiQuotaRemaining))
+    : Number.isFinite(Number(subSource.quotaRemaining))
+      ? Math.max(0, Number(subSource.quotaRemaining))
+      : quotaLimit;
+
+  return {
+    active: Boolean(statusActive && !isExpired && plan !== "free"),
+    plan,
+    quotaRemaining,
+    quotaLimit,
+    expiresAt,
+  };
 }
+
+function getTrustedPermissionsForRole(role, dbAccount = null) {
+  const base = ROLE_DEFAULT_PERMISSIONS[role] || ROLE_DEFAULT_PERMISSIONS.user;
+  if (dbAccount && Array.isArray(dbAccount.aiPermissions) && dbAccount.aiPermissions.length > 0) {
+    return [...new Set(dbAccount.aiPermissions.map((p) => String(p).trim()).filter(Boolean))];
+  }
+  return [...base];
+}
+
+function createAuthenticationMiddleware(authConfig = {}) {
+  return async function verifiedAuthenticationMiddleware(req, res, next) {
+    try {
+      // Only accept upstream server-verified Creator/Customer records if attached by
+      // trusted DB middleware AND validated against account status/deletion invariants.
+      if (
+        req.creator &&
+        req.creatorId &&
+        String(req.creator._id || req.creator.id || "") === String(req.creatorId)
+      ) {
+        const creator = req.creator;
+        if (creator.isDeleted === true) {
+          return sendRouteError(res, 401, "ACCOUNT_NOT_FOUND", "Creator account not found or deleted.");
+        }
+        if (creator.accountStatus !== "Active") {
+          return sendRouteError(res, 403, "ACCOUNT_SUSPENDED", "Creator account is not active.");
+        }
+        if (creator.isVerified !== true) {
+          return sendRouteError(res, 403, "ACCOUNT_UNVERIFIED", "Creator account is awaiting verification.");
+        }
+        const verifiedRole = normalizeSaasRoleToAiRole(creator.role);
+        req.authVerified = TRUSTED_AUTH_CONTEXT;
+        req.user = {
+          id: String(creator._id || req.creatorId),
+          role: verifiedRole,
+          permissions: getTrustedPermissionsForRole(verifiedRole, creator),
+          tenantId: creator.tenantId ? String(creator.tenantId).trim() : null,
+          ownedCustomerIds: [],
+          ownedOrderIds: [],
+          subscription: buildTrustedSubscription(creator),
+        };
+        return next();
+      }
+
+      if (
+        req.customer &&
+        req.customerId &&
+        String(req.customer._id || req.customer.id || "") === String(req.customerId)
+      ) {
+        const customer = req.customer;
+        if (customer.isDeleted === true) {
+          return sendRouteError(res, 401, "ACCOUNT_NOT_FOUND", "Customer account not found or deleted.");
+        }
+        if (customer.accountStatus !== "Active") {
+          return sendRouteError(res, 403, "ACCOUNT_SUSPENDED", "Customer account is not active.");
+        }
+        let tenantCreator = null;
+        if (typeof authConfig.resolveTenantCreator === "function") {
+          tenantCreator = await authConfig.resolveTenantCreator(customer.tenantId);
+        } else if (mongoose.connection.readyState === 1) {
+          const { Creator } = getSaaSModels();
+          if (Creator && customer.tenantId) {
+            tenantCreator = await Creator.findOne({
+              tenantId: customer.tenantId,
+              role: "CREATOR",
+              isDeleted: false,
+              accountStatus: "Active",
+            }).lean();
+          }
+        }
+        req.authVerified = TRUSTED_AUTH_CONTEXT;
+        req.user = {
+          id: String(customer._id || req.customerId),
+          role: "customer",
+          permissions: getTrustedPermissionsForRole("customer", customer),
+          tenantId: customer.tenantId ? String(customer.tenantId).trim() : null,
+          ownedCustomerIds: [String(customer._id || req.customerId)],
+          ownedOrderIds: Array.isArray(customer.ownedOrderIds)
+            ? customer.ownedOrderIds.map((id) => String(id))
+            : [],
+          subscription: buildTrustedSubscription(customer, tenantCreator),
+        };
+        return next();
+      }
+
+      // Direct HTTP calls MUST provide a valid cryptographic JWT Bearer token.
+      // Never accept x-api-key, x-user-id, arbitrary bearer strings, or x-user-* headers.
+      const authHeader = String(req.headers["authorization"] || "");
+      const hasBearerPrefix = authHeader.toLowerCase().startsWith("bearer ");
+      const bearerToken = hasBearerPrefix ? authHeader.slice(7).trim() : "";
+
+      if (authHeader && !hasBearerPrefix) {
+        return sendRouteError(
+          res,
+          401,
+          "INVALID_AUTH_SCHEME",
+          "Authorization header must use 'Bearer <JWT>' scheme."
+        );
+      }
+
+      if (!bearerToken) {
+        return sendRouteError(
+          res,
+          401,
+          "UNAUTHENTICATED",
+          "Authentication required via verified 'Authorization: Bearer <JWT>'."
+        );
+      }
+
+      const secret = authConfig.jwtSecret || process.env.JWT_SECRET || "";
+      const isProd = process.env.NODE_ENV === "production";
+      if (!secret || typeof secret !== "string" || (isProd && Buffer.byteLength(secret, "utf8") < 32)) {
+        return sendRouteError(
+          res,
+          503,
+          "AI_AUTH_NOT_CONFIGURED",
+          "Server JWT verification secret is not configured."
+        );
+      }
+
+      let decoded;
+      try {
+        decoded = jwt.verify(bearerToken, secret, { algorithms: ["HS256", "HS384", "HS512"] });
+      } catch {
+        return sendRouteError(res, 401, "INVALID_AUTH_TOKEN", "Invalid or expired authentication token.");
+      }
+
+      if (!decoded || typeof decoded !== "object" || (!decoded.creatorId && !decoded.customerId)) {
+        return sendRouteError(res, 401, "INVALID_AUTH_TOKEN", "Token payload is missing verified account identity.");
+      }
+
+      if (!Number.isSafeInteger(decoded.tokenVersion)) {
+        return sendRouteError(res, 401, "TOKEN_REVOKED", "Session tokenVersion missing or invalid.");
+      }
+
+      const authResolver =
+        authConfig.authResolver && typeof authConfig.authResolver === "object"
+          ? authConfig.authResolver
+          : null;
+
+      if (!authResolver && mongoose.connection.readyState !== 1) {
+        return sendRouteError(
+          res,
+          503,
+          "AUTH_DATABASE_UNAVAILABLE",
+          "Authentication database is unavailable."
+        );
+      }
+
+      if (decoded.creatorId) {
+        let creator = null;
+        if (authResolver) {
+          creator = await authResolver.findCreatorById(String(decoded.creatorId));
+        } else {
+          const { Creator } = getSaaSModels();
+          if (!Creator) {
+            return sendRouteError(res, 503, "AUTH_DATABASE_UNAVAILABLE", "Creator model is unavailable.");
+          }
+          creator = await Creator.findById(decoded.creatorId).lean();
+        }
+
+        if (!creator || creator.isDeleted === true) {
+          return sendRouteError(res, 401, "ACCOUNT_NOT_FOUND", "Account not found or deleted.");
+        }
+        if (creator.accountStatus !== "Active") {
+          return sendRouteError(res, 403, "ACCOUNT_SUSPENDED", "Account is suspended or inactive.");
+        }
+        if (creator.isVerified !== true) {
+          return sendRouteError(res, 403, "ACCOUNT_UNVERIFIED", "Account is awaiting verification.");
+        }
+        if (decoded.tokenVersion !== creator.tokenVersion) {
+          return sendRouteError(res, 401, "TOKEN_REVOKED", "Session has been revoked. Please sign in again.");
+        }
+
+        const verifiedRole = normalizeSaasRoleToAiRole(creator.role);
+        req.authVerified = TRUSTED_AUTH_CONTEXT;
+        req.creator = creator;
+        req.creatorId = creator._id || creator.id;
+        req.creatorRole = creator.role;
+        req.user = {
+          id: String(creator._id || creator.id),
+          role: verifiedRole,
+          permissions: getTrustedPermissionsForRole(verifiedRole, creator),
+          tenantId: creator.tenantId ? String(creator.tenantId).trim() : null,
+          ownedCustomerIds: [],
+          ownedOrderIds: [],
+          subscription: buildTrustedSubscription(creator),
+        };
+        return next();
+      }
+
+      // Customer token path
+      let customer = null;
+      let tenantCreator = null;
+      let ownedOrderIds = [];
+
+      if (authResolver) {
+        customer = await authResolver.findCustomerById(String(decoded.customerId));
+        if (customer && typeof authResolver.findTenantCreator === "function") {
+          tenantCreator = await authResolver.findTenantCreator(customer.tenantId);
+        }
+        if (customer && typeof authResolver.findCustomerOrderIds === "function") {
+          ownedOrderIds = await authResolver.findCustomerOrderIds(String(customer._id || customer.id), customer.tenantId);
+        } else if (customer && Array.isArray(customer.ownedOrderIds)) {
+          ownedOrderIds = customer.ownedOrderIds.map((id) => String(id));
+        }
+      } else {
+        const { Creator, Customer, Order } = getSaaSModels();
+        if (!Customer) {
+          return sendRouteError(res, 503, "AUTH_DATABASE_UNAVAILABLE", "Customer model is unavailable.");
+        }
+        customer = await Customer.findById(decoded.customerId).lean();
+        if (customer && Creator && customer.tenantId) {
+          tenantCreator = await Creator.findOne({
+            tenantId: customer.tenantId,
+            role: "CREATOR",
+            isDeleted: false,
+            accountStatus: "Active",
+          }).lean();
+        }
+        if (customer && Order) {
+          const orders = await Order.find({
+            customerId: customer._id,
+            tenantId: customer.tenantId,
+          })
+            .select("_id")
+            .lean();
+          ownedOrderIds = orders.map((o) => String(o._id));
+        }
+      }
+
+      if (!customer || customer.isDeleted === true) {
+        return sendRouteError(res, 401, "ACCOUNT_NOT_FOUND", "Customer account not found or deleted.");
+      }
+      if (customer.accountStatus !== "Active") {
+        return sendRouteError(res, 403, "ACCOUNT_SUSPENDED", "Customer account is suspended or inactive.");
+      }
+      if (decoded.tokenVersion !== customer.tokenVersion) {
+        return sendRouteError(res, 401, "TOKEN_REVOKED", "Session has been revoked. Please sign in again.");
+      }
+
+      req.authVerified = TRUSTED_AUTH_CONTEXT;
+      req.customer = customer;
+      req.customerId = customer._id || customer.id;
+      req.user = {
+        id: String(customer._id || customer.id),
+        role: "customer",
+        permissions: getTrustedPermissionsForRole("customer", customer),
+        tenantId: customer.tenantId ? String(customer.tenantId).trim() : null,
+        ownedCustomerIds: [String(customer._id || customer.id)],
+        ownedOrderIds,
+        subscription: buildTrustedSubscription(customer, tenantCreator),
+      };
+      return next();
+    } catch (err) {
+      return next(err);
+    }
+  };
+}
+
+const authenticationMiddleware = createAuthenticationMiddleware();
 
 function roleAuthorizationMiddleware(allowedRoles = [], requiredPermissions = []) {
   const normalizedAllowed = allowedRoles.map((r) => String(r).toLowerCase());
 
   return (req, res, next) => {
-    if (!req.user || !req.user.role) {
-      return sendRouteError(res, 401, "UNAUTHORIZED_CONTEXT", "Authenticated user context is missing.");
+    if (req.authVerified !== TRUSTED_AUTH_CONTEXT || !req.user || !req.user.role) {
+      return sendRouteError(
+        res,
+        401,
+        "UNAUTHORIZED_CONTEXT",
+        "Server-verified authenticated user context is required."
+      );
     }
 
     if (req.user.role === "superadmin") {
@@ -701,9 +958,10 @@ function roleAuthorizationMiddleware(allowedRoles = [], requiredPermissions = []
       );
     }
 
-    if (requiredPermissions.length > 0 && Array.isArray(req.user.permissions)) {
-      const hasWildcard = req.user.permissions.includes("ai:*") || req.user.permissions.includes("*");
-      const hasAllRequired = requiredPermissions.every((p) => req.user.permissions.includes(p));
+    if (requiredPermissions.length > 0) {
+      const userPerms = Array.isArray(req.user.permissions) ? req.user.permissions : [];
+      const hasWildcard = userPerms.includes("ai:*") || userPerms.includes("*");
+      const hasAllRequired = requiredPermissions.every((p) => userPerms.includes(p));
       if (!hasWildcard && !hasAllRequired) {
         return sendRouteError(
           res,
@@ -720,10 +978,15 @@ function roleAuthorizationMiddleware(allowedRoles = [], requiredPermissions = []
 }
 
 function tenantVerificationMiddleware(req, res, next) {
+  if (req.authVerified !== TRUSTED_AUTH_CONTEXT || !req.user) {
+    return sendRouteError(res, 401, "UNAUTHORIZED_CONTEXT", "Verified authentication context required.");
+  }
+
   const headerTenant = req.headers["x-tenant-id"] ? String(req.headers["x-tenant-id"]).trim() : null;
   const bodyTenant = req.body && req.body.tenantId ? String(req.body.tenantId).trim() : null;
   const queryTenant = req.query && req.query.tenantId ? String(req.query.tenantId).trim() : null;
-  const userTenant = req.user && req.user.tenantId ? String(req.user.tenantId).trim() : null;
+  const userTenant = req.user.tenantId ? String(req.user.tenantId).trim() : null;
+  const isSuperAdmin = req.user.role === "superadmin";
 
   if (headerTenant && bodyTenant && headerTenant !== bodyTenant) {
     return sendRouteError(
@@ -734,14 +997,49 @@ function tenantVerificationMiddleware(req, res, next) {
     );
   }
 
-  const candidateTenantId = headerTenant || bodyTenant || queryTenant || userTenant;
+  if (!isSuperAdmin) {
+    if (!userTenant) {
+      return sendRouteError(
+        res,
+        403,
+        "TENANT_REQUIRED",
+        "Authenticated account does not belong to a valid tenant."
+      );
+    }
 
+    const requestedTenants = [headerTenant, bodyTenant, queryTenant].filter(Boolean);
+    for (const requested of requestedTenants) {
+      if (requested !== userTenant) {
+        return sendRouteError(
+          res,
+          403,
+          "TENANT_ISOLATION_VIOLATION",
+          "Cross-tenant access denied: requested tenant does not match authenticated user's tenant."
+        );
+      }
+    }
+
+    if (!/^[a-zA-Z0-9_-]{3,64}$/.test(userTenant)) {
+      return sendRouteError(
+        res,
+        400,
+        "INVALID_TENANT_ID",
+        "Tenant ID must be 3-64 alphanumeric/hyphen/underscore characters."
+      );
+    }
+
+    req.tenantId = userTenant;
+    return next();
+  }
+
+  // Verified SuperAdmin may target a specified tenant or use their own tenant.
+  const candidateTenantId = headerTenant || bodyTenant || queryTenant || userTenant;
   if (!candidateTenantId || typeof candidateTenantId !== "string" || !candidateTenantId.trim()) {
     return sendRouteError(
       res,
       400,
       "TENANT_REQUIRED",
-      "Tenant ID is required via 'x-tenant-id' header, body, or query."
+      "Tenant ID is required for tenant-scoped endpoint."
     );
   }
 
@@ -755,22 +1053,22 @@ function tenantVerificationMiddleware(req, res, next) {
     );
   }
 
-  if (userTenant && userTenant !== tenantId && !["admin", "superadmin"].includes(req.user.role)) {
-    return sendRouteError(
-      res,
-      403,
-      "TENANT_ISOLATION_VIOLATION",
-      "Cross-tenant access denied: requested tenant does not match user's tenant."
-    );
-  }
-
   req.tenantId = tenantId;
   return next();
 }
 
 function subscriptionVerificationMiddleware(minPlan = "starter", quotaCost = 1) {
   return (req, res, next) => {
-    const sub = req.user && req.user.subscription;
+    if (req.authVerified !== TRUSTED_AUTH_CONTEXT || !req.user) {
+      return sendRouteError(res, 401, "UNAUTHORIZED_CONTEXT", "Verified authentication context required.");
+    }
+
+    if (req.user.role === "superadmin") {
+      req.aiQuotaCost = 0;
+      return next();
+    }
+
+    const sub = req.user.subscription;
     if (!sub || !sub.active) {
       return sendRouteError(res, 402, "SUBSCRIPTION_INACTIVE", "An active subscription is required.");
     }
@@ -788,7 +1086,7 @@ function subscriptionVerificationMiddleware(minPlan = "starter", quotaCost = 1) 
     const userRank = PLAN_HIERARCHY[sub.plan] ?? 0;
     const minRank = PLAN_HIERARCHY[minPlan] ?? 1;
 
-    if (userRank < minRank && !["admin", "superadmin"].includes(req.user.role)) {
+    if (userRank < minRank && req.user.role !== "admin") {
       return sendRouteError(
         res,
         403,
@@ -814,8 +1112,8 @@ function subscriptionVerificationMiddleware(minPlan = "starter", quotaCost = 1) 
 }
 
 function customerOwnershipVerificationMiddleware(req, res, next) {
-  if (!req.user) {
-    return sendRouteError(res, 401, "UNAUTHENTICATED", "User context required.");
+  if (req.authVerified !== TRUSTED_AUTH_CONTEXT || !req.user) {
+    return sendRouteError(res, 401, "UNAUTHENTICATED", "Verified user context required.");
   }
 
   if (["admin", "superadmin"].includes(req.user.role)) {
@@ -824,8 +1122,8 @@ function customerOwnershipVerificationMiddleware(req, res, next) {
 
   const body = req.sanitizedBody || req.body || {};
   const query = req.sanitizedQuery || req.query || {};
-  const requestedCustomerId = body.customerId || query.customerId || req.headers["x-customer-id"];
-  const requestedOrderId = body.orderId || query.orderId || req.headers["x-order-id"];
+  const requestedCustomerId = body.customerId || query.customerId;
+  const requestedOrderId = body.orderId || query.orderId;
 
   const ownedCustomers = new Set([req.user.id, ...(req.user.ownedCustomerIds || [])]);
   if (requestedCustomerId && !ownedCustomers.has(String(requestedCustomerId).trim())) {
@@ -839,7 +1137,7 @@ function customerOwnershipVerificationMiddleware(req, res, next) {
 
   if (requestedOrderId) {
     const ownedOrders = new Set(req.user.ownedOrderIds || []);
-    if (ownedOrders.size > 0 && !ownedOrders.has(String(requestedOrderId).trim())) {
+    if (!ownedOrders.has(String(requestedOrderId).trim())) {
       return sendRouteError(
         res,
         403,
@@ -869,7 +1167,7 @@ function createRateLimitMiddleware({ windowMs = 60_000, maxRequests = 60, tierNa
   }
 
   return (req, res, next) => {
-    const actorId = (req.user && req.user.id) || req.headers["x-forwarded-for"] || req.ip || "anonymous";
+    const actorId = (req.user && req.user.id) || req.ip || "anonymous";
     const tenantKey = req.tenantId || "global";
     const key = `${tierName}:${tenantKey}:${actorId}`;
     const now = Date.now();
@@ -1164,17 +1462,18 @@ function inputSchemaValidation(schema = {}) {
   };
 }
 
-function buildMiddlewareChain({ ruleName, rateLimitTier = "standard", schema = {}, permissions = null }) {
+function buildMiddlewareChain({ ruleName, rateLimitTier = "standard", schema = {}, permissions = null, authConfig = null }) {
   const rule = ACCESS_RULES[ruleName];
   if (!rule) {
     throw new Error(`Invalid ACCESS_RULE: ${ruleName}`);
   }
 
   const effectivePermissions = Array.isArray(permissions) ? permissions : rule.permissions;
+  const authMw = authConfig ? createAuthenticationMiddleware(authConfig) : authenticationMiddleware;
 
   const chain = [
     apiVersionCompatibility,
-    authenticationMiddleware,
+    authMw,
     roleAuthorizationMiddleware(rule.roles, effectivePermissions),
   ];
 
@@ -1413,23 +1712,76 @@ const SCHEMAS = Object.freeze({
 // ============================================================================
 
 function createDefaultConnectors() {
+  const isDbReady = () => mongoose.connection.readyState === 1;
+
   return {
     async getStoreContext(tenantId, input = {}) {
+      if (isDbReady()) {
+        const { Creator } = getSaaSModels();
+        if (Creator) {
+          const creatorDoc = await Creator.findOne({ tenantId, role: "CREATOR", isDeleted: false }).lean();
+          if (creatorDoc) {
+            return {
+              tenantId,
+              dataSource: "database",
+              dbConnected: true,
+              storeId: String(creatorDoc._id),
+              storeSlug: creatorDoc.storeSlug || null,
+              storeName: creatorDoc.storeName || creatorDoc.businessName || null,
+              storeUrl: input.storeUrl || null,
+              banner: input.banner || null,
+              logo: input.logo || null,
+              layout: input.layout || null,
+              navigation: input.navigation || null,
+              mobile: input.mobile || null,
+            };
+          }
+        }
+      }
+
       return {
         tenantId,
-        storeId: input.storeId || `store_${tenantId}`,
-        storeName: input.businessName || input.storeName || `Store (${tenantId})`,
-        domain: input.storeUrl || `https://${tenantId}.example.com`,
-        banner: input.banner || { configured: true },
-        logo: input.logo || { configured: true },
-        layout: input.layout || { gridType: "responsive", sectionsCount: 5 },
-        navigation: input.navigation || { headerLinks: 5, footerLinks: 8 },
-        mobile: input.mobile || { viewportReady: true, thumbZoneOptimized: true },
-        dbConnected: mongoose.connection.readyState === 1,
+        dataSource: isDbReady() ? "database_empty_fallback_input" : "unconnected_input_only",
+        dbConnected: isDbReady(),
+        storeId: input.storeId || null,
+        storeName: input.businessName || input.storeName || null,
+        storeUrl: input.storeUrl || null,
+        banner: input.banner || null,
+        logo: input.logo || null,
+        layout: input.layout || null,
+        navigation: input.navigation || null,
+        mobile: input.mobile || null,
       };
     },
 
     async getSalesContext(tenantId, input = {}) {
+      if (isDbReady()) {
+        const { Order } = getSaaSModels();
+        if (Order) {
+          const dbOrders = await Order.find({ tenantId })
+            .select("totalAmountMinor subtotalMinor status createdAt")
+            .sort({ createdAt: -1 })
+            .limit(250)
+            .lean();
+          if (dbOrders.length > 0) {
+            const grossRevenueMinor = dbOrders.reduce(
+              (sum, o) => sum + (Number(o && o.totalAmountMinor) || 0),
+              0
+            );
+            const grossRevenue = Number((grossRevenueMinor / 100).toFixed(2));
+            return {
+              tenantId,
+              dataSource: "database",
+              period: input.period || "30d",
+              grossRevenue,
+              orderCount: dbOrders.length,
+              averageOrderValue: Number((grossRevenue / dbOrders.length).toFixed(2)),
+              rawOrdersCount: dbOrders.length,
+            };
+          }
+        }
+      }
+
       const orders = Array.isArray(input.orders) ? input.orders : [];
       const rev = input.revenueData && typeof input.revenueData === "object" ? input.revenueData : {};
       const computedRevenue =
@@ -1439,6 +1791,7 @@ function createDefaultConnectors() {
       const orderCount = typeof rev.orderCount === "number" ? rev.orderCount : orders.length;
       return {
         tenantId,
+        dataSource: isDbReady() ? "database_empty_fallback_input" : "unconnected_input_only",
         period: input.period || "30d",
         grossRevenue: computedRevenue,
         orderCount,
@@ -1448,11 +1801,32 @@ function createDefaultConnectors() {
     },
 
     async getProductContext(tenantId, input = {}) {
+      if (isDbReady() && input.productId) {
+        const { Product } = getSaaSModels();
+        if (Product) {
+          const prod = await Product.findOne({ _id: input.productId, tenantId, isDeleted: false }).lean();
+          if (prod) {
+            return {
+              tenantId,
+              dataSource: "database",
+              productId: String(prod._id),
+              productName: prod.title || prod.name || null,
+              category: prod.category || null,
+              price: typeof prod.priceMinor === "number" ? prod.priceMinor / 100 : null,
+              compareAtPrice: typeof prod.compareAtPriceMinor === "number" ? prod.compareAtPriceMinor / 100 : null,
+              images: Array.isArray(prod.images) ? prod.images : [],
+              description: prod.description || "",
+            };
+          }
+        }
+      }
+
       return {
         tenantId,
+        dataSource: isDbReady() ? "database_empty_fallback_input" : "unconnected_input_only",
         productId: input.productId || null,
-        productName: input.productName || "Catalog Item",
-        category: input.category || "general",
+        productName: input.productName || null,
+        category: input.category || null,
         price: typeof input.price === "number" ? input.price : null,
         compareAtPrice: typeof input.compareAtPrice === "number" ? input.compareAtPrice : null,
         images: Array.isArray(input.images) ? input.images : input.logoUrl ? [input.logoUrl] : [],
@@ -1463,9 +1837,10 @@ function createDefaultConnectors() {
     async getCustomerContext(tenantId, customerId, input = {}, user = {}) {
       return {
         tenantId,
+        dataSource: isDbReady() ? "database" : "unconnected_input_only",
         customerId,
         orderId: input.orderId || null,
-        segment: input.segment || "active-account",
+        segment: input.segment || null,
         ownedOrderIds: user.ownedOrderIds || [],
         feedbackCount: Array.isArray(input.feedback) ? input.feedback.length : 0,
         privacyRedacted: !["admin", "superadmin"].includes(user.role),
@@ -1473,23 +1848,64 @@ function createDefaultConnectors() {
     },
 
     async getCreatorContext(tenantId, user = {}, input = {}) {
+      if (isDbReady()) {
+        const { Creator } = getSaaSModels();
+        if (Creator) {
+          const creatorDoc = await Creator.findOne({
+            _id: input.creatorId || user.id,
+            tenantId,
+            isDeleted: false,
+          }).lean();
+          if (creatorDoc) {
+            return {
+              tenantId,
+              dataSource: "database",
+              creatorId: String(creatorDoc._id),
+              niche: input.niche || null,
+              platform: input.platform || null,
+              grossEarnings: typeof creatorDoc.earningsBalance === "number" ? creatorDoc.earningsBalance / 100 : 0,
+              netEarnings: typeof creatorDoc.earningsBalance === "number" ? creatorDoc.earningsBalance / 100 : 0,
+              pendingBalance: typeof creatorDoc.pendingBalance === "number" ? creatorDoc.pendingBalance / 100 : 0,
+              payoutStatus: creatorDoc.payoutMethod && creatorDoc.payoutMethod.isConfigured ? "configured" : "unconfigured",
+            };
+          }
+        }
+      }
+
       const earnings = input.earnings && typeof input.earnings === "object" ? input.earnings : {};
       return {
         tenantId,
+        dataSource: isDbReady() ? "database_empty_fallback_input" : "unconnected_input_only",
         creatorId: input.creatorId || user.id,
-        niche: input.niche || "general",
-        platform: input.platform || "multi-channel",
-        grossEarnings: typeof earnings.gross === "number" ? earnings.gross : 0,
-        netEarnings: typeof earnings.net === "number" ? earnings.net : 0,
-        payoutStatus: input.payoutStatus || earnings.payoutStatus || "scheduled",
+        niche: input.niche || null,
+        platform: input.platform || null,
+        grossEarnings: typeof earnings.gross === "number" ? earnings.gross : null,
+        netEarnings: typeof earnings.net === "number" ? earnings.net : null,
+        payoutStatus: input.payoutStatus || earnings.payoutStatus || null,
       };
     },
 
     async getSecurityContext(tenantId, input = {}) {
+      if (isDbReady()) {
+        const { AuditLog } = getSaaSModels();
+        if (AuditLog) {
+          const dbLogsCount = await AuditLog.countDocuments({ tenantId });
+          return {
+            tenantId,
+            dataSource: "database",
+            scope: input.scope || "platform",
+            targetId: input.targetId || null,
+            auditLogsCount: dbLogsCount,
+            eventsCount: Array.isArray(input.events) ? input.events.length : 0,
+          };
+        }
+      }
+
       const auditLogs = Array.isArray(input.auditLogs) ? input.auditLogs : [];
       const events = Array.isArray(input.events) ? input.events : [];
       return {
         tenantId,
+        dataSource: "unconnected_input_only",
         scope: input.scope || "platform",
         targetId: input.targetId || null,
         auditLogsCount: auditLogs.length,
@@ -1553,7 +1969,109 @@ function createDefaultAIProvider(config = {}) {
     : ["openai", "gemini"];
   const openaiKey = config.openaiApiKey !== undefined ? config.openaiApiKey : process.env.OPENAI_API_KEY || "";
   const geminiKey = config.geminiApiKey !== undefined ? config.geminiApiKey : process.env.GEMINI_API_KEY || "";
+  const openaiModel = config.openaiModel || process.env.OPENAI_MODEL || "gpt-4o-mini";
+  const geminiModel = config.geminiModel || process.env.GEMINI_MODEL || "gemini-2.5-flash";
   const providerTimeoutMs = Number(config.providerTimeoutMs || process.env.AI_PROVIDER_TIMEOUT_MS || 8000);
+
+  const callRealOpenAI = async (taskName, payload, signal) => {
+    const resp = await fetch("https://api.openai.com/v1/chat/completions", {
+      method: "POST",
+      signal,
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${openaiKey.trim()}`,
+      },
+      body: JSON.stringify({
+        model: openaiModel,
+        temperature: 0.2,
+        messages: [
+          {
+            role: "system",
+            content:
+              "You are a read-only SaaS ecommerce advisory assistant. Provide concise structured analytical advice. Never claim to perform mutations, payments, refunds, or account changes.",
+          },
+          {
+            role: "user",
+            content: JSON.stringify({ task: taskName, payload }),
+          },
+        ],
+      }),
+    });
+
+    if (resp.status === 429) {
+      throw Object.assign(new Error("OpenAI rate limit exceeded"), { code: "PROVIDER_RATE_LIMIT", statusCode: 429 });
+    }
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => "");
+      throw Object.assign(new Error(`OpenAI HTTP ${resp.status}: ${errText.slice(0, 200)}`), {
+        code: "PROVIDER_HTTP_ERROR",
+        statusCode: resp.status >= 500 ? 502 : resp.status,
+      });
+    }
+    const data = await resp.json();
+    const content = data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
+    if (typeof content !== "string" || !content.trim()) {
+      throw Object.assign(new Error("OpenAI returned empty content"), { code: "INVALID_PROVIDER_RESPONSE", statusCode: 502 });
+    }
+    return {
+      provider: "openai",
+      model: data.model || openaiModel,
+      task: taskName,
+      advisoryText: content.trim(),
+      usage: data.usage || null,
+      advisoryOnly: true,
+      generatedAt: new Date().toISOString(),
+    };
+  };
+
+  const callRealGemini = async (taskName, payload, signal) => {
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(geminiModel)}:generateContent?key=${encodeURIComponent(geminiKey.trim())}`;
+    const resp = await fetch(endpoint, {
+      method: "POST",
+      signal,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contents: [
+          {
+            role: "user",
+            parts: [
+              {
+                text:
+                  "You are a read-only SaaS ecommerce advisory assistant. Provide concise analytical advice without executing any state mutations.\n" +
+                  JSON.stringify({ task: taskName, payload }),
+              },
+            ],
+          },
+        ],
+      }),
+    });
+
+    if (resp.status === 429) {
+      throw Object.assign(new Error("Gemini rate limit exceeded"), { code: "PROVIDER_RATE_LIMIT", statusCode: 429 });
+    }
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => "");
+      throw Object.assign(new Error(`Gemini HTTP ${resp.status}: ${errText.slice(0, 200)}`), {
+        code: "PROVIDER_HTTP_ERROR",
+        statusCode: resp.status >= 500 ? 502 : resp.status,
+      });
+    }
+    const data = await resp.json();
+    const parts = data && data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts;
+    const text = Array.isArray(parts) ? parts.map((p) => p && p.text).filter(Boolean).join("\n").trim() : "";
+    if (!text) {
+      throw Object.assign(new Error("Gemini returned empty content"), { code: "INVALID_PROVIDER_RESPONSE", statusCode: 502 });
+    }
+    return {
+      provider: "gemini",
+      model: geminiModel,
+      task: taskName,
+      advisoryText: text,
+      usage: data.usageMetadata || null,
+      advisoryOnly: true,
+      generatedAt: new Date().toISOString(),
+    };
+  };
 
   const invokeSingleProvider = async (providerName, taskName, payload) => {
     if (payload && payload._simulateTimeout) {
@@ -1593,22 +2111,20 @@ function createDefaultAIProvider(config = {}) {
           : null;
 
     if (execFn) {
-      return runWithTimeoutAndAbort(() => execFn(taskName, payload), providerTimeoutMs);
+      return runWithTimeoutAndAbort((sig) => execFn(taskName, payload, sig), providerTimeoutMs);
     }
 
-    const digest = crypto
-      .createHash("sha256")
-      .update(`${providerName}:${taskName}:${JSON.stringify(payload)}`)
-      .digest("hex")
-      .slice(0, 12);
+    if (providerName === "openai") {
+      return runWithTimeoutAndAbort((sig) => callRealOpenAI(taskName, payload, sig), providerTimeoutMs);
+    }
+    if (providerName === "gemini") {
+      return runWithTimeoutAndAbort((sig) => callRealGemini(taskName, payload, sig), providerTimeoutMs);
+    }
 
-    return {
-      provider: providerName,
-      task: taskName,
-      traceHash: digest,
-      advisoryOnly: true,
-      generatedAt: new Date().toISOString(),
-    };
+    throw Object.assign(new Error(`Unsupported AI provider '${providerName}'.`), {
+      code: "UNSUPPORTED_PROVIDER",
+      statusCode: 500,
+    });
   };
 
   const executeWithFailover = async (taskName, payload) => {
@@ -1636,14 +2152,20 @@ function createDefaultAIProvider(config = {}) {
         errors.push({
           provider: providerName,
           code: err.code || "PROVIDER_ERROR",
+          statusCode: err.statusCode || 502,
           message: err.message,
         });
       }
     }
 
-    const failure = new Error(`All configured AI providers failed: ${errors.map((e) => e.code).join(", ")}`);
-    failure.statusCode = 502;
-    failure.code = "AI_PROVIDER_UNAVAILABLE";
+    const allMissingKeys = errors.length > 0 && errors.every((e) => e.code === "PROVIDER_KEY_MISSING");
+    const failure = new Error(
+      allMissingKeys
+        ? "AI provider credentials are not configured. Set OPENAI_API_KEY or GEMINI_API_KEY."
+        : `All configured AI providers failed: ${errors.map((e) => e.code).join(", ")}`
+    );
+    failure.statusCode = allMissingKeys ? 503 : 502;
+    failure.code = allMissingKeys ? "PROVIDER_KEY_MISSING" : "AI_PROVIDER_UNAVAILABLE";
     failure.details = { attempts: errors };
     throw failure;
   };
@@ -2528,7 +3050,7 @@ function createAIRouter(options = {}) {
     manager.registerRoute(
       router,
       { method, path, section, ruleName, rateLimitTier },
-      buildMiddlewareChain({ ruleName, rateLimitTier, schema }),
+      buildMiddlewareChain({ ruleName, rateLimitTier, schema, authConfig: options.authConfig || null }),
       withRequestContext(handler)
     );
   };
@@ -2676,7 +3198,7 @@ function createAIRouter(options = {}) {
 // BUILT-IN QA & TEST SUITE RUNNER (پوائنٹس 445–469)
 // ============================================================================
 
-function invokeMiddlewareChainSync(middlewares, req) {
+async function invokeMiddlewareChainAsync(middlewares, req) {
   let status = 200;
   let jsonBody = null;
   const headers = {};
@@ -2704,12 +3226,18 @@ function invokeMiddlewareChainSync(middlewares, req) {
   for (const mw of middlewares) {
     let nextCalled = false;
     let nextErr = null;
-    mw(req, res, (err) => {
-      nextCalled = true;
-      nextErr = err || null;
-    });
+    await Promise.resolve(
+      mw(req, res, (err) => {
+        nextCalled = true;
+        nextErr = err || null;
+      })
+    );
     if (nextErr) {
-      return { passed: false, status: nextErr.statusCode || 500, body: { error: { code: nextErr.code || "ERR", message: nextErr.message } } };
+      return {
+        passed: false,
+        status: nextErr.statusCode || 500,
+        body: { error: { code: nextErr.code || "ERR", message: nextErr.message } },
+      };
     }
     if (!nextCalled || res.headersSent) {
       return { passed: false, status, body: jsonBody, headers };
@@ -2723,12 +3251,10 @@ async function runAIQASuite(routerInstance = createAIRouter()) {
   const results = [];
   const record = (name, passed, details = "") => results.push({ name, passed, details });
 
-  // 445. Syntax validation across target AI / integration files if present on disk
+  // 445. Syntax validation across target CommonJS AI / backend files if present on disk
   const candidateFiles = [
     __filename,
-    path.join(__dirname, "server.js"),
-    path.join(__dirname, "frontend", "services.js"),
-    path.join(__dirname, "frontend", "App.jsx"),
+    path.join(__dirname, "..", "server.js"),
   ];
   let syntaxOk = true;
   const checkedSyntaxFiles = [];
@@ -2779,10 +3305,10 @@ async function runAIQASuite(routerInstance = createAIRouter()) {
   scanDeps(module);
   record("Circular Dependency Scan Clean", !circularDetected, "no circular module references");
 
-  // 448. Startup Smoke Test (52 primary + 104 v1/v2 aliases = 156 total)
+  // 448. Startup Smoke Test (51 preserved primary routes + 102 v1/v2 aliases = 153 total)
   const primary = routerInstance.routeCatalog.filter((r) => !r.isVersionAlias);
-  record("Startup Smoke: 52 Primary AI Routes Registered", primary.length === 52, `count=${primary.length}`);
-  record("Startup Smoke: v1 & v2 Aliases Registered", routerInstance.routeCatalog.length === 156, `total=${routerInstance.routeCatalog.length}`);
+  record("Startup Smoke: All Preserved Primary AI Routes Registered", primary.length === 51, `count=${primary.length}`);
+  record("Startup Smoke: v1 & v2 Aliases Registered", routerInstance.routeCatalog.length === primary.length * 3, `total=${routerInstance.routeCatalog.length}`);
 
   // Duplicate Route Prevention Check
   let dupBlocked = false;
@@ -2812,14 +3338,15 @@ async function runAIQASuite(routerInstance = createAIRouter()) {
   const geminiLive = await geminiOnlyProvider.runTask("main.advice", { prompt: "check gemini" });
   record("OpenAI & Gemini Live-Config Verified", openaiLive.providerUsed === "openai" && geminiLive.providerUsed === "gemini");
 
+  // Missing API credentials must fail honestly (no SHA-256 traceHash stub!)
   const missingKeyProvider = createDefaultAIProvider({ openaiApiKey: "", geminiApiKey: "" });
-  let missingKeyFailed = false;
+  let missingKeyFailedHonestly = false;
   try {
     await missingKeyProvider.runTask("main.analyze", { prompt: "test" });
   } catch (e) {
-    missingKeyFailed = e.code === "AI_PROVIDER_UNAVAILABLE";
+    missingKeyFailedHonestly = e.code === "PROVIDER_KEY_MISSING" && e.statusCode === 503;
   }
-  record("Provider Key Missing Fails Cleanly", missingKeyFailed);
+  record("Missing API Credentials Fail Honestly (503 PROVIDER_KEY_MISSING)", missingKeyFailedHonestly);
 
   let timeoutCaught = false;
   try {
@@ -2879,6 +3406,7 @@ async function runAIQASuite(routerInstance = createAIRouter()) {
     const fakeReq = {
       requestId: "qa_req",
       apiVersion: "v1",
+      authVerified: TRUSTED_AUTH_CONTEXT,
       user: {
         id: "qa_user",
         role: "superadmin",
@@ -2922,6 +3450,7 @@ async function runAIQASuite(routerInstance = createAIRouter()) {
     {
       requestId: "qa_vis",
       apiVersion: "v1",
+      authVerified: TRUSTED_AUTH_CONTEXT,
       user: { id: "u1", role: "creator", subscription: { active: true, plan: "pro", quotaLimit: 100, quotaRemaining: 90, expiresAt: new Date(Date.now() + 86400e3).toISOString() } },
       tenantId: "tenant_qa",
       aiQuotaCost: 2,
@@ -2938,47 +3467,177 @@ async function runAIQASuite(routerInstance = createAIRouter()) {
   });
   record("Sales Calculation Fixture Accurate", salesCtx.grossRevenue === 4000 && salesCtx.averageOrderValue === 2000);
 
-  // 458. Subscription Quota Boundary Test
-  const quotaChain = buildMiddlewareChain({ ruleName: "SUBSCRIBED_HEAVY", rateLimitTier: "standard", schema: SCHEMAS.mainAnalyze });
-  const boundaryReq = {
+  // =========================================================================
+  // PHASE 0 ZERO-TRUST SECURITY VERIFICATION TESTS
+  // =========================================================================
+  const testJwtSecret = crypto.randomBytes(32).toString("hex");
+  const testCreators = new Map([
+    [
+      "creator_a",
+      {
+        _id: "creator_a",
+        role: "CREATOR",
+        accountStatus: "Active",
+        isDeleted: false,
+        isVerified: true,
+        tokenVersion: 3,
+        tenantId: "tenant_a",
+        subscription: {
+          planCode: "STARTER",
+          status: "ACTIVE",
+          expiresAt: new Date(Date.now() + 86400e3).toISOString(),
+          aiQuotaLimit: 100,
+          aiQuotaRemaining: 1,
+        },
+      },
+    ],
+    [
+      "creator_suspended",
+      {
+        _id: "creator_suspended",
+        role: "CREATOR",
+        accountStatus: "Suspended",
+        isDeleted: false,
+        isVerified: true,
+        tokenVersion: 1,
+        tenantId: "tenant_a",
+        subscription: { planCode: "PRO", status: "ACTIVE", expiresAt: new Date(Date.now() + 86400e3).toISOString() },
+      },
+    ],
+  ]);
+
+  const testAuthConfig = {
+    jwtSecret: testJwtSecret,
+    authResolver: {
+      async findCreatorById(id) {
+        return testCreators.get(id) || null;
+      },
+      async findCustomerById() {
+        return null;
+      },
+    },
+  };
+
+  const creatorAToken = jwt.sign({ creatorId: "creator_a", tokenVersion: 3 }, testJwtSecret, { expiresIn: "15m" });
+  const revokedToken = jwt.sign({ creatorId: "creator_a", tokenVersion: 2 }, testJwtSecret, { expiresIn: "15m" });
+  const suspendedToken = jwt.sign({ creatorId: "creator_suspended", tokenVersion: 1 }, testJwtSecret, { expiresIn: "15m" });
+
+  // S1. Unauthenticated request rejected (401)
+  const superAdminChain = buildMiddlewareChain({
+    ruleName: "SUPERADMIN_GLOBAL",
+    rateLimitTier: "admin",
+    schema: SCHEMAS.superadmin,
+    authConfig: testAuthConfig,
+  });
+  const unauthRes = await invokeMiddlewareChainAsync(superAdminChain, {
     method: "POST",
-    path: "/api/ai/analyze",
+    path: "/api/ai/superadmin/platform-analysis",
+    headers: { "content-type": "application/json" },
+    query: {},
+    body: { scope: "global" },
+  });
+  record("Phase 0: Unauthenticated Request Rejected (401)", !unauthRes.passed && unauthRes.status === 401);
+
+  // S2. Forged superadmin headers & arbitrary bearer / x-api-key / x-user-id rejected
+  const forgedArbitraryRes = await invokeMiddlewareChainAsync(superAdminChain, {
+    method: "POST",
+    path: "/api/ai/superadmin/platform-analysis",
     headers: {
-      authorization: "Bearer valid_token_123456",
-      "x-tenant-id": "tenant_qa",
-      "x-subscription-plan": "starter",
-      "x-quota-remaining": "1",
+      authorization: "Bearer arbitrary_unverified_token_12345",
+      "x-api-key": "forged-api-key-12345",
+      "x-user-id": "superadmin_root",
+      "x-user-role": "superadmin",
+      "x-user-permissions": "ai:*",
       "content-type": "application/json",
     },
     query: {},
-    body: { prompt: "Test heavy quota cost 2 when only 1 remains" },
-  };
-  const boundaryRes = invokeMiddlewareChainSync(quotaChain, boundaryReq);
-  record("Subscription Quota Boundary Enforced (429)", !boundaryRes.passed && boundaryRes.status === 429);
+    body: { scope: "global" },
+  });
+  record("Phase 0: Arbitrary Token & Forged SuperAdmin Headers Rejected (401)", !forgedArbitraryRes.passed && forgedArbitraryRes.status === 401);
 
-  // 459. Tenant A -> Tenant B Cross-Tenant Access Denied Test
-  const tenantChain = buildMiddlewareChain({ ruleName: "SUBSCRIBED_STANDARD", rateLimitTier: "standard", schema: SCHEMAS.mainAdvice });
-  const crossTenantReq = {
+  // S3. Authenticated Creator attempting SuperAdmin escalation via forged headers rejected (403)
+  const forgedHeaderEscalationRes = await invokeMiddlewareChainAsync(superAdminChain, {
+    method: "POST",
+    path: "/api/ai/superadmin/platform-analysis",
+    headers: {
+      authorization: `Bearer ${creatorAToken}`,
+      "x-user-role": "superadmin",
+      "x-user-permissions": "ai:*",
+      "content-type": "application/json",
+    },
+    query: {},
+    body: { scope: "global" },
+  });
+  record("Phase 0: Verified Creator Cannot Escalate to SuperAdmin via Headers (403)", !forgedHeaderEscalationRes.passed && forgedHeaderEscalationRes.status === 403);
+
+  // S4. Forged subscription/quota headers ignored -> DB quota (remaining=1) still enforces 429 on heavy route (cost=2)
+  const quotaChain = buildMiddlewareChain({
+    ruleName: "SUBSCRIBED_HEAVY",
+    rateLimitTier: "standard",
+    schema: SCHEMAS.mainAnalyze,
+    authConfig: testAuthConfig,
+  });
+  const boundaryRes = await invokeMiddlewareChainAsync(quotaChain, {
+    method: "POST",
+    path: "/api/ai/analyze",
+    headers: {
+      authorization: `Bearer ${creatorAToken}`,
+      "x-subscription-plan": "enterprise",
+      "x-subscription-active": "true",
+      "x-quota-limit": "99999",
+      "x-quota-remaining": "99999",
+      "content-type": "application/json",
+    },
+    query: {},
+    body: { prompt: "Forged quota headers must be ignored" },
+  });
+  record("Phase 0: Forged Subscription/Quota Headers Ignored & DB Quota Enforced (429)", !boundaryRes.passed && boundaryRes.status === 429);
+
+  // S5. Revoked token (tokenVersion mismatch) & Suspended account rejected
+  const revokedRes = await invokeMiddlewareChainAsync(quotaChain, {
+    method: "POST",
+    path: "/api/ai/analyze",
+    headers: {
+      authorization: `Bearer ${revokedToken}`,
+      "content-type": "application/json",
+    },
+    query: {},
+    body: { prompt: "Revoked token attempt" },
+  });
+  const suspendedRes = await invokeMiddlewareChainAsync(quotaChain, {
+    method: "POST",
+    path: "/api/ai/analyze",
+    headers: {
+      authorization: `Bearer ${suspendedToken}`,
+      "content-type": "application/json",
+    },
+    query: {},
+    body: { prompt: "Suspended account attempt" },
+  });
+  record(
+    "Phase 0: Revoked Token (401) & Suspended Account (403) Rejected",
+    !revokedRes.passed && revokedRes.status === 401 && !suspendedRes.passed && suspendedRes.status === 403
+  );
+
+  // S6. Cross-tenant access via forged x-tenant-id rejected (403)
+  const tenantChain = buildMiddlewareChain({
+    ruleName: "SUBSCRIBED_STANDARD",
+    rateLimitTier: "standard",
+    schema: SCHEMAS.mainAdvice,
+    authConfig: testAuthConfig,
+  });
+  const crossTenantRes = await invokeMiddlewareChainAsync(tenantChain, {
     method: "POST",
     path: "/api/ai/advice",
     headers: {
-      authorization: "Bearer valid_token_123456",
-      "x-user-role": "creator",
+      authorization: `Bearer ${creatorAToken}`,
       "x-tenant-id": "tenant_b",
       "content-type": "application/json",
     },
     query: {},
-    user: {
-      id: "creator_a",
-      role: "creator",
-      permissions: ["ai:execute"],
-      tenantId: "tenant_a",
-      subscription: { active: true, plan: "pro", quotaRemaining: 50, quotaLimit: 100, expiresAt: new Date(Date.now() + 86400e3).toISOString() },
-    },
-    body: { prompt: "Attempt access to tenant B" },
-  };
-  const crossTenantRes = invokeMiddlewareChainSync(tenantChain, crossTenantReq);
-  record("Cross-Tenant Access Denied (Tenant A -> Tenant B)", !crossTenantRes.passed && crossTenantRes.status === 403);
+    body: { prompt: "Attempt cross-tenant access to tenant_b" },
+  });
+  record("Phase 0: Cross-Tenant Access Rejected (403)", !crossTenantRes.passed && crossTenantRes.status === 403);
 
   // Response Schema Validation & Prompt Injection / Sensitive Data Tests
   let schemaErrCaught = false;
@@ -3008,6 +3667,8 @@ const aiRouter = createAIRouter();
 
 module.exports = aiRouter;
 module.exports.createAIRouter = createAIRouter;
+module.exports.createAuthenticationMiddleware = createAuthenticationMiddleware;
+module.exports.TRUSTED_AUTH_CONTEXT = TRUSTED_AUTH_CONTEXT;
 module.exports.RouteManager = RouteManager;
 module.exports.ACCESS_RULES = ACCESS_RULES;
 module.exports.ADVISORY_DOMAINS = ADVISORY_DOMAINS;

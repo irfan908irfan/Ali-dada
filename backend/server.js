@@ -9,24 +9,28 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const rateLimit = require('express-rate-limit');
 const crypto = require('crypto');
+const path = require('path');
 
-const { Creator, Customer } = require('./models/UserModels');
+mongoose.set('bufferCommands', false);
+
+const {
+  Creator,
+  Customer,
+  Notification,
+  normalizeRole,
+  normalizeCreatorRole,
+  toAuditActorRole,
+  expandRoleQueryValues
+} = require('./models/UserModels');
 const Product = require('./models/Product');
 const Payout = require('./models/Payout');
 const AuditLogModule = require('./models/AuditLog');
 const AuditLog = AuditLogModule.AuditLog || AuditLogModule;
 
-let Notification = null;
-try {
-  const NotificationModule = require('./models/Notification');
-  Notification = NotificationModule.Notification || NotificationModule;
-} catch {
-  Notification = null;
-}
-
 const {
   Order,
   Coupon,
+  SettlementLedger,
   DomainInvariantError,
   OptimisticLockError
 } = require('./models/Order');
@@ -49,7 +53,11 @@ class ApiError extends Error {
   }
 }
 
-const PORT = Number(process.env.PORT) || 5000;
+const PORT =
+  Number(process.env.APP_PORT) ||
+  (Number(process.env.PORT) && Number(process.env.PORT) !== 8080
+    ? Number(process.env.PORT)
+    : 3000);
 const NODE_ENV = process.env.NODE_ENV || 'development';
 const MONGO_URI =
   process.env.MONGO_URI || 'mongodb://127.0.0.1:27017/creator_storefront_saas';
@@ -118,15 +126,17 @@ const BUILTIN_PROMO_COUPONS = {
   }
 };
 
-const JWT_SECRET = process.env.JWT_SECRET || 'dev_secret_change_in_production';
+const JWT_SECRET = process.env.JWT_SECRET ? String(process.env.JWT_SECRET) : '';
 
 if (
   NODE_ENV === 'production' &&
-  (!process.env.JWT_SECRET ||
+  (!JWT_SECRET ||
     JWT_SECRET === 'dev_secret_change_in_production' ||
     Buffer.byteLength(JWT_SECRET, 'utf8') < 32)
 ) {
-  throw new Error('Production requires a strong JWT_SECRET of at least 32 bytes.');
+  throw new Error(
+    'Production requires a strong JWT_SECRET of at least 32 bytes.'
+  );
 }
 
 const PLAN_TIER_RANK = {
@@ -271,7 +281,15 @@ const VALID_PAYMENT_METHODS = ['COD', 'JAZZCASH', 'EASYPAISA', 'CARD'];
 const VALID_SUBSCRIPTION_PAYMENT_METHODS = ['JAZZCASH', 'EASYPAISA', 'CARD'];
 const VALID_REFUNDABLE_PAYMENT_METHODS = ['CARD', 'JAZZCASH', 'EASYPAISA'];
 const VALID_PAYOUT_METHODS = ['BANK_TRANSFER', 'JAZZCASH', 'EASYPAISA'];
-const VALID_PAYOUT_STATUSES = ['Pending', 'Processing', 'Paid', 'Rejected', 'Failed'];
+const VALID_PAYOUT_STATUSES = [
+  'PENDING',
+  'PROCESSING',
+  'APPROVED',
+  'PAID',
+  'REJECTED',
+  'FAILED',
+  'CANCELLED'
+];
 
 const AUDIT_ALLOWED_TARGET_MODELS = [
   'Creator',
@@ -279,6 +297,7 @@ const AUDIT_ALLOWED_TARGET_MODELS = [
   'Order',
   'Product',
   'Coupon',
+  'Payout',
   'System'
 ];
 const AUDIT_ALLOWED_ACTOR_ROLES = [
@@ -307,20 +326,163 @@ function normalizeTenantId(value) {
   return cleaned || DEFAULT_TENANT_ID;
 }
 
+function normalizeStrictTenantId(value) {
+  if (value === undefined || value === null) return '';
+  const raw =
+    typeof value === 'object' && typeof value.toHexString === 'function'
+      ? value.toHexString()
+      : String(value);
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '')
+    .slice(0, 64);
+}
+
+function resolveStrictPayoutTenantId(actor) {
+  const tenantId = normalizeStrictTenantId(actor?.tenantId);
+  if (!tenantId) {
+    throw new ApiError(
+      403,
+      'Tenant ownership is required for payout operations.'
+    );
+  }
+  return tenantId;
+}
+
+function extractRequestedPayoutTenantInput(req) {
+  const candidates = [
+    { source: 'header', value: req?.headers?.['x-tenant-id'] },
+    { source: 'query', value: req?.query?.tenantId },
+    { source: 'body', value: req?.body?.tenantId }
+  ];
+  const resolved = [];
+  for (const entry of candidates) {
+    if (
+      entry.value !== undefined &&
+      entry.value !== null &&
+      String(entry.value).trim() !== ''
+    ) {
+      const normalized = normalizeStrictTenantId(entry.value);
+      if (!normalized) {
+        throw new ApiError(400, `Invalid ${entry.source} tenantId.`);
+      }
+      resolved.push(normalized);
+    }
+  }
+  if (resolved.length > 1 && new Set(resolved).size > 1) {
+    throw new ApiError(400, 'Conflicting tenantId values in request.');
+  }
+  return resolved[0] || '';
+}
+
+async function assertPayoutTenantScope(
+  req,
+  actorTenantId,
+  { allowSuperAdminCrossTenant = false } = {}
+) {
+  const requestedTenantId = extractRequestedPayoutTenantInput(req);
+  if (!requestedTenantId) {
+    return actorTenantId;
+  }
+  if (allowSuperAdminCrossTenant && isSuperAdminRole(req.creatorRole)) {
+    return requestedTenantId;
+  }
+  if (requestedTenantId !== actorTenantId) {
+    await triggerUnauthorizedAccessAlert({
+      tenantId: actorTenantId,
+      actorId: req.creatorId || null,
+      actorRole: req.creatorRole || 'Unknown',
+      path: req.originalUrl,
+      method: req.method,
+      ipAddress: req.ip,
+      reason: `Cross-tenant payout access denied (actor=${actorTenantId}, requested=${requestedTenantId})`
+    }).catch(() => {});
+    throw new ApiError(403, 'Cross-tenant payout access denied.');
+  }
+  return actorTenantId;
+}
+
+const CANONICAL_TO_LEGACY_PAYOUT_STATUS = {
+  PENDING: 'Pending',
+  PROCESSING: 'Processing',
+  APPROVED: 'Approved',
+  PAID: 'Paid',
+  REJECTED: 'Rejected',
+  FAILED: 'Failed',
+  CANCELLED: 'Cancelled'
+};
+
+const ACTIVE_PAYOUT_QUERY_STATUSES = [
+  'PENDING',
+  'PROCESSING',
+  'APPROVED',
+  'Pending',
+  'Processing',
+  'Approved'
+];
+
+function normalizePayoutStatus(value) {
+  if (typeof value !== 'string') return '';
+  const upper = value.trim().toUpperCase();
+  return VALID_PAYOUT_STATUSES.includes(upper) ? upper : '';
+}
+
+function expandPayoutStatusQueryValues(statusValue) {
+  const canonical = normalizePayoutStatus(statusValue);
+  if (!canonical) return [];
+  const legacy = CANONICAL_TO_LEGACY_PAYOUT_STATUS[canonical];
+  return legacy && legacy !== canonical ? [canonical, legacy] : [canonical];
+}
+
+function resolvePayoutAmountMinor(payoutDoc) {
+  if (!payoutDoc) return null;
+  if (Number.isSafeInteger(payoutDoc.amountMinor) && payoutDoc.amountMinor > 0) {
+    return payoutDoc.amountMinor;
+  }
+  if (Number.isSafeInteger(payoutDoc.amount) && payoutDoc.amount > 0) {
+    return payoutDoc.amount;
+  }
+  return null;
+}
+
+function serializePayoutResponse(payoutDoc) {
+  if (!payoutDoc) return null;
+  const plain =
+    typeof payoutDoc.toObject === 'function'
+      ? payoutDoc.toObject({ virtuals: true })
+      : { ...payoutDoc };
+  const resolvedAmountMinor = resolvePayoutAmountMinor(plain);
+  if (resolvedAmountMinor !== null) {
+    if (!Number.isSafeInteger(plain.amountMinor)) {
+      plain.amountMinor = resolvedAmountMinor;
+    }
+    if (!Number.isSafeInteger(plain.amount)) {
+      plain.amount = resolvedAmountMinor;
+    }
+  }
+  return plain;
+}
+
 function getCustomerDisplayName(customerDoc) {
   return customerDoc?.fullName || customerDoc?.name || '';
 }
 
 function isSuperAdminRole(role) {
-  return ['SuperAdmin', 'SUPER_ADMIN'].includes(role);
+  return normalizeCreatorRole(role) === 'SUPER_ADMIN';
 }
 
 function isAdminRole(role) {
-  return ['Admin', 'SuperAdmin', 'ADMIN', 'SUPER_ADMIN'].includes(role);
+  const canonical = normalizeCreatorRole(role);
+  return canonical === 'ADMIN' || canonical === 'SUPER_ADMIN';
 }
 
 function isCreatorRole(role) {
-  return ['Creator', 'CREATOR'].includes(role);
+  return normalizeCreatorRole(role) === 'CREATOR';
+}
+
+function isCustomerRole(role) {
+  return normalizeRole(role) === 'CUSTOMER';
 }
 
 function toMinorUnits(amount) {
@@ -402,7 +564,21 @@ function escapeRegex(value) {
 }
 
 function createToken(payload, expiresIn) {
+  if (!JWT_SECRET || JWT_SECRET === 'dev_secret_change_in_production') {
+    throw new ApiError(503, 'JWT_SECRET is not configured.');
+  }
   return jwt.sign(payload, JWT_SECRET, { expiresIn });
+}
+
+function verifyAuthToken(token) {
+  if (!JWT_SECRET || JWT_SECRET === 'dev_secret_change_in_production') {
+    throw new ApiError(503, 'JWT_SECRET is not configured.');
+  }
+  try {
+    return jwt.verify(token, JWT_SECRET);
+  } catch {
+    throw new ApiError(401, 'Invalid or expired token.');
+  }
 }
 
 function hashResetToken(rawToken) {
@@ -544,10 +720,15 @@ async function createNotification(
         ? message.trim().slice(0, 1000)
         : cleanTitle;
 
+    const canonicalRecipientRole = normalizeRole(recipientRole) || 'SYSTEM';
+    const cleanCategory = String(category || 'SYSTEM').trim().toUpperCase() || 'SYSTEM';
+    const cleanRecipientId =
+      canonicalRecipientRole === 'SYSTEM' ? null : recipientId || null;
+
     const effectiveDedupKey =
       typeof dedupKey === 'string' && dedupKey.trim()
         ? dedupKey.trim().slice(0, 200)
-        : `${cleanTenantId}:${recipientRole}:${recipientId || 'broadcast'}:${category}:${cleanTitle}`;
+        : `${cleanTenantId}:${canonicalRecipientRole}:${cleanRecipientId || 'broadcast'}:${cleanCategory}:${cleanTitle}`;
 
     if (isDuplicateNotification(effectiveDedupKey)) {
       return { deduplicated: true, notification: null };
@@ -557,19 +738,20 @@ async function createNotification(
     const expiresAt = buildRetentionExpiresAt(retentionDays, now);
     const resolvedModel =
       recipientModel ||
-      (recipientRole === 'Customer'
+      (canonicalRecipientRole === 'CUSTOMER'
         ? 'Customer'
-        : ['Creator', 'Admin', 'SuperAdmin'].includes(recipientRole)
+        : ['CREATOR', 'ADMIN', 'SUPER_ADMIN'].includes(canonicalRecipientRole)
           ? 'Creator'
-          : undefined);
+          : 'System');
 
     const docPayload = {
       tenantId: cleanTenantId,
-      recipientId: recipientId || null,
-      recipientRole,
+      recipientId: cleanRecipientId,
+      recipientRole: canonicalRecipientRole,
       ...(resolvedModel ? { recipientModel: resolvedModel } : {}),
       creatorId: creatorId || null,
-      category: String(category || 'SYSTEM').toUpperCase(),
+      type: cleanCategory,
+      category: cleanCategory,
       severity: String(severity || 'INFO').toUpperCase(),
       title: cleanTitle,
       message: cleanMessage,
@@ -619,7 +801,7 @@ async function notifyStaffByRoles(
     session = null
   }
 ) {
-  const targetRoles = Array.isArray(roles) ? roles : [roles];
+  const targetRoles = expandRoleQueryValues(Array.isArray(roles) ? roles : [roles]);
   const cleanTenant = normalizeTenantId(tenantId);
   const staffList = await Creator.find({
     role: { $in: targetRoles },
@@ -631,17 +813,14 @@ async function notifyStaffByRoles(
 
   for (const staff of staffList) {
     const staffTenant = normalizeTenantId(staff.tenantId);
-    if (
-      cleanTenant !== DEFAULT_TENANT_ID &&
-      staffTenant !== DEFAULT_TENANT_ID &&
-      staffTenant !== cleanTenant
-    ) {
+    const staffCanonicalRole = normalizeCreatorRole(staff.role);
+    if (!isSuperAdminRole(staffCanonicalRole) && staffTenant !== cleanTenant) {
       continue;
     }
     await createNotification({
       tenantId: cleanTenant,
       recipientId: staff._id,
-      recipientRole: staff.role,
+      recipientRole: normalizeCreatorRole(staff.role) || 'ADMIN',
       recipientModel: 'Creator',
       creatorId: creatorId || null,
       category,
@@ -662,7 +841,7 @@ async function notifyCustomer(customerId, payload, tenantId = null, session = nu
   return createNotification({
     tenantId,
     recipientId: customerId,
-    recipientRole: 'Customer',
+    recipientRole: 'CUSTOMER',
     recipientModel: 'Customer',
     ...payload,
     session
@@ -673,7 +852,7 @@ async function notifyCreator(creatorId, payload, tenantId = null, session = null
   return createNotification({
     tenantId,
     recipientId: creatorId,
-    recipientRole: 'Creator',
+    recipientRole: 'CREATOR',
     recipientModel: 'Creator',
     creatorId,
     ...payload,
@@ -682,18 +861,19 @@ async function notifyCreator(creatorId, payload, tenantId = null, session = null
 }
 
 async function notifyAdmin(payload, tenantId = null, session = null) {
-  return notifyStaffByRoles(['Admin'], { tenantId, ...payload, session });
+  return notifyStaffByRoles(['ADMIN'], { tenantId, ...payload, session });
 }
 
 async function notifySuperAdmin(payload, tenantId = null, session = null) {
-  return notifyStaffByRoles(['SuperAdmin'], { tenantId, ...payload, session });
+  return notifyStaffByRoles(['SUPER_ADMIN'], { tenantId, ...payload, session });
 }
 
 async function notifySystem(payload, tenantId = null, session = null) {
   await createNotification({
     tenantId,
     recipientId: null,
-    recipientRole: 'System',
+    recipientRole: 'SYSTEM',
+    recipientModel: 'System',
     category: payload.category || 'SYSTEM',
     severity: payload.severity || 'INFO',
     title: payload.title || 'System Event',
@@ -865,6 +1045,10 @@ async function triggerPayoutAlert({
   metadata = {},
   session = null
 }) {
+  const cleanTenantId = normalizeStrictTenantId(tenantId);
+  if (!cleanTenantId) {
+    throw new ApiError(500, 'tenantId is required for payout alerts.');
+  }
   if (creatorId) {
     await notifyCreator(
       creatorId,
@@ -876,7 +1060,7 @@ async function triggerPayoutAlert({
         dedupKey: dedupKey ? `${dedupKey}:creator` : undefined,
         metadata
       },
-      tenantId,
+      cleanTenantId,
       session
     );
   }
@@ -890,7 +1074,7 @@ async function triggerPayoutAlert({
       dedupPrefix: dedupKey,
       metadata
     },
-    tenantId,
+    cleanTenantId,
     session
   );
 }
@@ -1854,9 +2038,14 @@ function calculateChildOrderFinancialsMinor(
   };
 }
 
-async function resolveCouponRecord(cleanCode, session = null) {
+async function resolveCouponRecord(
+  cleanCode,
+  session = null,
+  tenantId = DEFAULT_TENANT_ID
+) {
+  const normalizedTenant = normalizeTenantId(tenantId);
   if (Coupon) {
-    const query = Coupon.findOne({ code: cleanCode });
+    const query = Coupon.findOne({ code: cleanCode, tenantId: normalizedTenant });
     if (session) {
       query.session(session);
     } else {
@@ -1877,20 +2066,35 @@ function evaluateCouponDiscountMinor(coupon, subtotalMinor, creatorId = null) {
   if (!coupon || coupon.isActive === false) {
     throw new ApiError(400, 'Coupon is inactive or invalid.');
   }
-  if (coupon.expiresAt && new Date(coupon.expiresAt) <= new Date()) {
+  const now = new Date();
+  if (coupon.startsAt && new Date(coupon.startsAt) > now) {
+    throw new ApiError(400, 'Coupon is not active yet.');
+  }
+  const effectiveExpiry = coupon.expiryDate || coupon.expiresAt;
+  if (effectiveExpiry && new Date(effectiveExpiry) <= now) {
     throw new ApiError(400, 'Coupon has expired.');
   }
   if (
+    Number.isSafeInteger(coupon.usageLimit) &&
+    Number.isSafeInteger(coupon.usedCount) &&
+    coupon.usedCount >= coupon.usageLimit
+  ) {
+    throw new ApiError(400, 'Coupon usage limit reached.');
+  }
+  const isCreatorScoped =
+    coupon.scope === 'Creator' || Boolean(coupon.creatorId);
+  if (
+    isCreatorScoped &&
     coupon.creatorId &&
     creatorId &&
     String(coupon.creatorId) !== String(creatorId)
   ) {
     throw new ApiError(400, 'Coupon is not valid for this store.');
   }
-  if (coupon.creatorId && !creatorId) {
+  if (isCreatorScoped && !creatorId) {
     throw new ApiError(400, 'Specify creatorId for store-specific coupon.');
   }
-  const minSubtotal = Number(coupon.minSubtotal) || 0;
+  const minSubtotal = Number(coupon.minOrderAmount ?? coupon.minSubtotal) || 0;
   if (subtotalMinor < minSubtotal) {
     throw new ApiError(
       400,
@@ -1913,11 +2117,9 @@ function evaluateCouponDiscountMinor(coupon, subtotalMinor, creatorId = null) {
     throw new ApiError(400, 'Unsupported coupon discount type.');
   }
 
-  if (
-    Number.isSafeInteger(coupon.maxDiscountAmount) &&
-    coupon.maxDiscountAmount > 0
-  ) {
-    rawDiscount = Math.min(rawDiscount, coupon.maxDiscountAmount);
+  const maxCap = coupon.maxDiscount ?? coupon.maxDiscountAmount;
+  if (Number.isSafeInteger(maxCap) && maxCap > 0) {
+    rawDiscount = Math.min(rawDiscount, maxCap);
   }
 
   const discountAmount = Math.max(
@@ -2007,7 +2209,10 @@ function classifySubscriptionTransition(prevPlanCode, nextPlanCode, isRenewal = 
 
 function hasSubscriptionPaymentReference(creatorDoc, paymentRef) {
   if (!paymentRef) return false;
-  if (creatorDoc?.subscription?.lastPaymentIntentId === paymentRef) {
+  if (
+    creatorDoc?.subscription?.paymentReference === paymentRef ||
+    creatorDoc?.subscription?.lastPaymentIntentId === paymentRef
+  ) {
     return true;
   }
   const history = Array.isArray(creatorDoc?.subscription?.billingHistory)
@@ -2034,11 +2239,13 @@ function recordPendingSubscriptionReference(
     const existingIdx = history.findIndex(
       (entry) => entry && entry.paymentReference === paymentReference
     );
+    const resolvedAmount = plan ? plan.price : amount || 0;
     const pendingEntry = {
       planCode: plan ? plan.code : planCode,
       actionType,
-      amount: plan ? plan.price : amount || 0,
-      paymentMethod: paymentMethod || 'UNKNOWN',
+      amountMinor: normalizeStoredAmountToMinor(resolvedAmount),
+      amount: resolvedAmount,
+      paymentMethod: paymentMethod || 'MANUAL',
       paymentReference,
       status: 'PROCESSING',
       recordedAt: now
@@ -2053,11 +2260,13 @@ function recordPendingSubscriptionReference(
   creatorDoc.subscription = {
     ...existingSub,
     pendingPlanCode: plan ? plan.code : planCode,
+    pendingPlanStatus: 'PENDING',
     pendingActionType: actionType,
     pendingPaymentReference:
       paymentReference || existingSub.pendingPaymentReference || '',
     pendingPaymentMethod:
-      paymentMethod || existingSub.pendingPaymentMethod || '',
+      paymentMethod || existingSub.pendingPaymentMethod || null,
+    pendingRequestedAt: existingSub.pendingRequestedAt || now,
     pendingUpdatedAt: now,
     billingHistory: history.slice(-50)
   };
@@ -2081,10 +2290,17 @@ function recordFailedSubscriptionPayment(
     ? history.findIndex((e) => e && e.paymentReference === paymentReference)
     : -1;
 
+  const resolvedPlanCode =
+    (planCode && SUBSCRIPTION_PLANS[planCode]?.code) ||
+    (existingSub.pendingPlanCode && SUBSCRIPTION_PLANS[existingSub.pendingPlanCode]?.code) ||
+    'FREE';
+  const resolvedPrice = SUBSCRIPTION_PLANS[resolvedPlanCode]?.price || 0;
+
   const failedEntry = {
-    planCode: planCode || existingSub.pendingPlanCode || 'UNKNOWN',
-    amount: SUBSCRIPTION_PLANS[planCode]?.price || 0,
-    paymentMethod: paymentMethod || existingSub.pendingPaymentMethod || 'UNKNOWN',
+    planCode: resolvedPlanCode,
+    amountMinor: normalizeStoredAmountToMinor(resolvedPrice),
+    amount: resolvedPrice,
+    paymentMethod: paymentMethod || existingSub.pendingPaymentMethod || 'MANUAL',
     paymentReference: paymentReference || existingSub.pendingPaymentReference || '',
     status: 'FAILED',
     failureReason: String(reason || 'Payment failed').slice(0, 240),
@@ -2099,9 +2315,10 @@ function recordFailedSubscriptionPayment(
 
   creatorDoc.subscription = {
     ...existingSub,
-    pendingPlanCode: '',
+    pendingPlanCode: null,
+    pendingPlanStatus: 'NONE',
     pendingPaymentReference: '',
-    pendingPaymentMethod: '',
+    pendingPaymentMethod: null,
     lastPaymentStatus: 'FAILED',
     lastPaymentFailureReason: failedEntry.failureReason,
     billingHistory: history.slice(-50)
@@ -2150,6 +2367,16 @@ function activateSubscriptionOnCreator(
     ? [...creatorDoc.subscription.billingHistory]
     : [];
 
+  const effectivePaymentMethod =
+    paymentMethod ||
+    creatorDoc.subscription?.lastPaymentMethod ||
+    (plan.code === 'FREE' ? 'FREE' : 'SYSTEM');
+  const effectivePaymentRef =
+    paymentRef ||
+    creatorDoc.subscription?.paymentReference ||
+    creatorDoc.subscription?.lastPaymentIntentId ||
+    (plan.code === 'FREE' ? 'FREE-TIER' : '');
+
   if (paymentRef) {
     const existingIdx = history.findIndex(
       (entry) => entry && entry.paymentReference === paymentRef
@@ -2157,10 +2384,12 @@ function activateSubscriptionOnCreator(
     const completedEntry = {
       planCode: plan.code,
       actionType: transitionType,
+      amountMinor: normalizeStoredAmountToMinor(plan.price),
       amount: plan.price,
-      paymentMethod: paymentMethod || 'SYSTEM',
+      paymentMethod: effectivePaymentMethod,
       paymentReference: paymentRef,
       status: 'PAID',
+      paidAt: now,
       activatedAt: now,
       expiresAt: newExpiresAt
     };
@@ -2175,19 +2404,24 @@ function activateSubscriptionOnCreator(
     planCode: plan.code,
     status: 'ACTIVE',
     startedAt: creatorDoc.subscription?.startedAt || now,
+    lastRenewedAt: now,
     renewedAt: now,
     expiresAt: newExpiresAt,
+    durationDays: plan.durationDays > 0 ? plan.durationDays : null,
     lastActionType: transitionType,
+    paymentReference: effectivePaymentRef,
     lastPaymentIntentId:
-      paymentRef || creatorDoc.subscription?.lastPaymentIntentId || '',
-    lastPaymentMethod:
-      paymentMethod || creatorDoc.subscription?.lastPaymentMethod || '',
+      paymentRef || creatorDoc.subscription?.lastPaymentIntentId || effectivePaymentRef,
+    lastPaymentMethod: effectivePaymentMethod,
     lastPaymentStatus: plan.price > 0 ? 'PAID' : 'FREE',
     lastPaymentFailureReason: '',
-    pendingPlanCode: '',
+    paymentVerified: true,
+    paymentVerifiedAt: now,
+    pendingPlanCode: null,
+    pendingPlanStatus: 'NONE',
     pendingActionType: '',
     pendingPaymentReference: '',
-    pendingPaymentMethod: '',
+    pendingPaymentMethod: null,
     pendingUpdatedAt: null,
     billingHistory: history.slice(-50)
   };
@@ -2402,18 +2636,20 @@ function resolveActorContext(actorId, req, metadata = {}) {
     }
   }
 
-  if (actorRole === 'System' && !actorId) {
+  actorRole = toAuditActorRole(actorRole) || actorRole;
+
+  if (actorRole === 'System') {
     return {
       tenantId: normalizeTenantId(metadata.tenantId || req?.creator?.tenantId || req?.customer?.tenantId),
-      actorId: null,
+      actorId: actorId || 'SYSTEM',
       actorRole: 'System',
-      actorModel: undefined,
+      actorModel: 'SystemActor',
       creatorId: metadata.creatorId || null,
       rawMeta: metadata
     };
   }
 
-  if (!actorModel) {
+  if (!actorModel || actorModel === 'System') {
     actorModel = actorRole === 'Customer' ? 'Customer' : 'Creator';
   }
 
@@ -2574,13 +2810,15 @@ function applyAuditIdentityFilters(query, filter) {
 
 function applyAuditActionAndTagFilters(query, filter) {
   if (query.actorRole !== undefined && query.actorRole !== '') {
+    const normalizedAuditRole =
+      typeof query.actorRole === 'string' ? toAuditActorRole(query.actorRole) : '';
     if (
-      typeof query.actorRole !== 'string' ||
-      !AUDIT_ALLOWED_ACTOR_ROLES.includes(query.actorRole)
+      !normalizedAuditRole ||
+      !AUDIT_ALLOWED_ACTOR_ROLES.includes(normalizedAuditRole)
     ) {
       throw new ApiError(400, 'Invalid actorRole filter.');
     }
-    filter.actorRole = query.actorRole;
+    filter.actorRole = normalizedAuditRole;
   }
 
   if (query.targetModel !== undefined && query.targetModel !== '') {
@@ -3461,7 +3699,13 @@ async function reserveOrderItemsAndComputeSubtotalMinor(session, tenantId, creat
   return { orderItems, subtotalMinor };
 }
 
-async function computeGroupDiscountsMinor(creatorGroups, rawCouponCode, session = null) {
+async function computeGroupDiscountsMinor(
+  creatorGroups,
+  rawCouponCode,
+  session = null,
+  customerTenantId = DEFAULT_TENANT_ID
+) {
+  const normalizedCustomerTenant = normalizeTenantId(customerTenantId);
   const discountsByCreator = new Map();
   if (
     !rawCouponCode ||
@@ -3472,7 +3716,11 @@ async function computeGroupDiscountsMinor(creatorGroups, rawCouponCode, session 
   }
 
   const cleanCode = rawCouponCode.trim().toUpperCase().slice(0, 40);
-  const resolved = await resolveCouponRecord(cleanCode, session);
+  const resolved = await resolveCouponRecord(
+    cleanCode,
+    session,
+    normalizedCustomerTenant
+  );
   if (!resolved) {
     throw new ApiError(404, 'Coupon not found.');
   }
@@ -3485,6 +3733,7 @@ async function computeGroupDiscountsMinor(creatorGroups, rawCouponCode, session 
     for (const item of group.items) {
       const productQuery = Product.findOne({
         _id: item.productId,
+        tenantId: normalizedCustomerTenant,
         creatorId: group.creatorId,
         isActive: true,
         isDeleted: false
@@ -3589,14 +3838,17 @@ async function createSingleChildOrderViaSaaSModel(
     isPrimaryChildOrder,
     index,
     customerId,
+    customerTenantId = DEFAULT_TENANT_ID,
     customerName,
     address,
     group,
     discountAmountMinor = 0,
     couponRecord = null,
+    redeemCouponOnThisOrder = false,
     paymentMethod
   }
 ) {
+  const normalizedCustomerTenant = normalizeTenantId(customerTenantId);
   const creator = await Creator.findOne({
     _id: group.creatorId,
     isDeleted: false,
@@ -3608,6 +3860,9 @@ async function createSingleChildOrderViaSaaSModel(
   }
 
   const creatorTenantId = normalizeTenantId(creator.tenantId);
+  if (creatorTenantId !== normalizedCustomerTenant) {
+    throw new ApiError(403, 'Cross-tenant store checkout is forbidden.');
+  }
 
   const { orderItems, subtotalMinor } =
     await reserveOrderItemsAndComputeSubtotalMinor(
@@ -3622,15 +3877,50 @@ async function createSingleChildOrderViaSaaSModel(
     throw new ApiError(400, 'Cart items subtotal mismatch.');
   }
 
+  const hasDiscount = discountAmountMinor > 0 && Boolean(couponRecord);
+  const couponFundedBy = hasDiscount
+    ? couponRecord.fundedBy || 'Platform'
+    : 'Platform';
+  const platformFundedAmount = !hasDiscount
+    ? 0
+    : couponFundedBy === 'Creator'
+      ? 0
+      : couponFundedBy === 'Shared'
+        ? Math.floor(discountAmountMinor / 2)
+        : discountAmountMinor;
+  const creatorFundedAmount = hasDiscount
+    ? discountAmountMinor - platformFundedAmount
+    : 0;
+
   const financials = calculateChildOrderFinancialsMinor(
     subtotalMinor,
     discountAmountMinor,
     DELIVERY_CHARGES_MINOR,
     COMMISSION_BPS,
-    0
+    platformFundedAmount
   );
 
   const orderNumber = `ORD-${crypto.randomBytes(6).toString('hex').toUpperCase()}-${index + 1}`;
+  const isDbCouponForThisOrder =
+    hasDiscount && Boolean(couponRecord?._id) && Boolean(redeemCouponOnThisOrder);
+  const minOrderGapOnSplit =
+    isDbCouponForThisOrder &&
+    Number(couponRecord.minOrderAmount || 0) > subtotalMinor;
+
+  const appliedCouponPayload = hasDiscount
+    ? {
+        ...(isDbCouponForThisOrder && !minOrderGapOnSplit
+          ? { couponId: couponRecord._id }
+          : {}),
+        code: couponRecord.code,
+        scope: couponRecord.scope || 'Platform',
+        discountType: couponRecord.discountType,
+        discountValue: couponRecord.discountValue,
+        fundedBy: couponFundedBy,
+        platformFundedAmount,
+        creatorFundedAmount
+      }
+    : {};
 
   const orderPayload = {
     tenantId: creatorTenantId,
@@ -3653,6 +3943,7 @@ async function createSingleChildOrderViaSaaSModel(
     subtotal: financials.subtotal,
     deliveryCharges: financials.deliveryCharges,
     discountAmount: financials.discountAmount,
+    discountFundedBy: couponFundedBy,
     platformSubsidy: financials.platformSubsidy,
     platformCommission: financials.platformCommission,
     creatorEarnings: financials.creatorEarnings,
@@ -3660,8 +3951,8 @@ async function createSingleChildOrderViaSaaSModel(
     paymentMethod,
     paymentStatus: 'Pending',
     orderStatus: 'Pending',
-    couponCode: couponRecord ? couponRecord.code : undefined,
-    couponId: couponRecord?._id || undefined
+    couponCode: hasDiscount ? couponRecord.code : undefined,
+    couponId: isDbCouponForThisOrder ? couponRecord._id : undefined
   };
 
   if (typeof Order.createOrderWithCouponCheckout !== 'function') {
@@ -3675,20 +3966,7 @@ async function createSingleChildOrderViaSaaSModel(
     tenantId: orderPayload.tenantId,
     orderData: {
       ...orderPayload,
-      appliedCoupon: couponRecord?._id
-        ? {
-            couponId: couponRecord._id,
-            code: couponRecord.code,
-            scope: couponRecord.scope || 'Platform',
-            discountType: couponRecord.discountType,
-            discountValue: couponRecord.discountValue,
-            fundedBy: couponRecord.fundedBy || 'Platform',
-            platformFundedAmount:
-              couponRecord.fundedBy === 'Creator' ? 0 : financials.discountAmount,
-            creatorFundedAmount:
-              couponRecord.fundedBy === 'Creator' ? financials.discountAmount : 0
-          }
-        : {}
+      appliedCoupon: appliedCouponPayload
     },
     actorId: customerId,
     actorRole: 'Customer',
@@ -3700,6 +3978,19 @@ async function createSingleChildOrderViaSaaSModel(
 
   if (!childOrderDoc || !childOrderDoc._id) {
     throw new ApiError(500, 'Failed to create order via SaaS checkout.');
+  }
+
+  if (isDbCouponForThisOrder && minOrderGapOnSplit && Coupon?.redeemAtomically) {
+    await Coupon.redeemAtomically({
+      tenantId: creatorTenantId,
+      couponId: couponRecord._id,
+      customerId,
+      orderId: childOrderDoc._id,
+      discountAmount: discountAmountMinor,
+      platformFundedAmount,
+      creatorFundedAmount,
+      session
+    });
   }
 
   const persistedOrder = await Order.findById(childOrderDoc._id).session(session);
@@ -3714,9 +4005,9 @@ async function createSingleChildOrderViaSaaSModel(
 
   if (paymentMethod === 'COD') {
     const balanceUpdate = await Creator.updateOne(
-      { _id: creator._id },
+      { _id: creator._id, tenantId: creatorTenantId },
       { $inc: { pendingBalance: financials.creatorEarnings } },
-      session ? { session } : undefined
+      session ? { session, allowSensitiveUpdate: true } : { allowSensitiveUpdate: true }
     );
     if (balanceUpdate.modifiedCount !== 1) {
       throw new ApiError(409, 'Could not update creator pendingBalance.');
@@ -3747,6 +4038,7 @@ async function createMultiVendorChildOrders(
   session,
   {
     customerId,
+    customerTenantId = DEFAULT_TENANT_ID,
     customerName,
     address,
     creatorGroups,
@@ -3754,19 +4046,49 @@ async function createMultiVendorChildOrders(
     couponCode
   }
 ) {
+  const normalizedCustomerTenant = normalizeTenantId(customerTenantId);
+  const sellerIds = creatorGroups.map((g) => g.creatorId);
+  const activeCreators = await Creator.find({
+    _id: { $in: sellerIds },
+    isDeleted: false,
+    isVerified: true,
+    accountStatus: 'Active'
+  })
+    .select('_id tenantId')
+    .session(session)
+    .lean();
+
+  if (activeCreators.length !== sellerIds.length) {
+    throw new ApiError(404, 'One of the stores is unavailable.');
+  }
+  const hasCrossTenantSeller = activeCreators.some(
+    (c) => normalizeTenantId(c.tenantId) !== normalizedCustomerTenant
+  );
+  if (hasCrossTenantSeller) {
+    throw new ApiError(403, 'Cross-tenant checkout is forbidden.');
+  }
+
   const { discountsByCreator, couponRecord, appliedCoupon } =
-    await computeGroupDiscountsMinor(creatorGroups, couponCode, session);
+    await computeGroupDiscountsMinor(
+      creatorGroups,
+      couponCode,
+      session,
+      normalizedCustomerTenant
+    );
 
   const checkoutGroupId =
     'GRP-' + crypto.randomBytes(10).toString('hex').toUpperCase();
   const createdOrders = [];
   let grandTotalAmountMinor = 0;
+  let dbCouponRedeemed = false;
 
   for (let i = 0; i < creatorGroups.length; i++) {
     const isPrimary = i === 0;
     const primaryOrderId = isPrimary ? null : createdOrders[0]._id;
     const groupDiscountMinor =
       discountsByCreator.get(String(creatorGroups[i].creatorId)) || 0;
+    const shouldRedeemHere =
+      Boolean(couponRecord?._id) && groupDiscountMinor > 0 && !dbCouponRedeemed;
 
     const childOrder = await createSingleChildOrderViaSaaSModel(session, {
       checkoutGroupId,
@@ -3774,13 +4096,19 @@ async function createMultiVendorChildOrders(
       isPrimaryChildOrder: isPrimary,
       index: i,
       customerId,
+      customerTenantId: normalizedCustomerTenant,
       customerName,
       address,
       group: creatorGroups[i],
       discountAmountMinor: groupDiscountMinor,
-      couponRecord,
+      couponRecord: groupDiscountMinor > 0 ? couponRecord : null,
+      redeemCouponOnThisOrder: shouldRedeemHere,
       paymentMethod
     });
+
+    if (shouldRedeemHere) {
+      dbCouponRedeemed = true;
+    }
 
     const nextTotal = grandTotalAmountMinor + Number(childOrder.totalAmount || 0);
     if (!Number.isSafeInteger(nextTotal)) {
@@ -3832,15 +4160,17 @@ async function reconcileOrderPaymentViaModel(
     Number.isSafeInteger(expectedAmountMinor) && expectedAmountMinor > 0
       ? expectedAmountMinor
       : Number(order.totalAmount) || 0;
+  const computedGatewayEventId = resolvedPaymentRef
+    ? `${order.paymentMethod}:${order._id.toString()}:${nextPaymentStatus}:${resolvedPaymentRef}`
+    : `${order.paymentMethod}:${order._id.toString()}:${nextPaymentStatus}`;
 
   let updatedOrder = order;
+  let isIdempotentReplay = false;
   if (typeof Order.reconcilePaymentCallback === 'function') {
     const res = await Order.reconcilePaymentCallback({
       tenantId: normalizeTenantId(order.tenantId),
       provider: order.paymentMethod,
-      gatewayEventId:
-        resolvedPaymentRef ||
-        `${order.paymentMethod}-${order._id.toString()}-${nextPaymentStatus}`,
+      gatewayEventId: computedGatewayEventId,
       orderId: order._id,
       paymentStatus: nextPaymentStatus,
       paymentReference: resolvedPaymentRef,
@@ -3853,14 +4183,13 @@ async function reconcileOrderPaymentViaModel(
       session
     });
     updatedOrder = res?.order || res || order;
+    isIdempotentReplay = Boolean(res?.idempotentReplay);
   } else if (typeof Order.updatePaymentStatusAndReconcile === 'function') {
     const res = await Order.updatePaymentStatusAndReconcile(
       {
         tenantId: normalizeTenantId(order.tenantId),
         provider: order.paymentMethod,
-        gatewayEventId:
-          resolvedPaymentRef ||
-          `${order.paymentMethod}-${order._id.toString()}-${nextPaymentStatus}`,
+        gatewayEventId: computedGatewayEventId,
         orderId: order._id,
         paymentStatus: nextPaymentStatus,
         paymentReference: resolvedPaymentRef,
@@ -3875,6 +4204,7 @@ async function reconcileOrderPaymentViaModel(
       session ? { session } : undefined
     );
     updatedOrder = res?.order || res || order;
+    isIdempotentReplay = Boolean(res?.idempotentReplay);
   } else {
     if (paymentReference) order.paymentReference = paymentReference;
     order.paymentStatus = nextPaymentStatus;
@@ -3885,11 +4215,11 @@ async function reconcileOrderPaymentViaModel(
     updatedOrder = order;
   }
 
-  if (outcome === 'PAID') {
+  if (outcome === 'PAID' && !isIdempotentReplay) {
     const balanceUpdate = await Creator.updateOne(
-      { _id: order.creatorId },
+      { _id: order.creatorId, tenantId: normalizeTenantId(order.tenantId) },
       { $inc: { pendingBalance: Number(order.creatorEarnings) || 0 } },
-      session ? { session } : undefined
+      session ? { session, allowSensitiveUpdate: true } : { allowSensitiveUpdate: true }
     );
     if (balanceUpdate.modifiedCount !== 1) {
       throw new ApiError(409, 'Failed to credit creator pendingBalance.');
@@ -4046,17 +4376,24 @@ async function settleCheckoutGroupPayment(
     0
   );
 
+  if (
+    resolvedOutcome === 'PAID' &&
+    Number.isSafeInteger(expectedAmountMinor) &&
+    expectedAmountMinor > 0 &&
+    expectedAmountMinor !== groupTotalMinor
+  ) {
+    throw new ApiError(
+      422,
+      `Payment callback amount (${expectedAmountMinor}) does not match checkout group total (${groupTotalMinor}).`
+    );
+  }
+
   const results = [];
   for (const order of orders) {
     const settled = await reconcileOrderPaymentViaModel(session, order, {
       outcome: resolvedOutcome,
       paymentReference,
-      expectedAmountMinor:
-        Number.isSafeInteger(expectedAmountMinor) && expectedAmountMinor > 0
-          ? expectedAmountMinor
-          : orders.length === 1
-            ? Number(order.totalAmount) || 0
-            : groupTotalMinor,
+      expectedAmountMinor: Number(order.totalAmount) || 0,
       failureReason,
       actorId,
       req
@@ -4246,14 +4583,13 @@ async function applyRefundAndClawbackViaSaaSModel(
     allowBalanceDeficitHold = true
   }
 ) {
-  await clawbackCreatorEarningsForRefund(session, order, {
-    clawbackAmountMinor: refundDelta.clawbackDeltaMinor,
-    allowBalanceDeficitHold
-  });
+  const orderTenantId = normalizeTenantId(order.tenantId);
+  const wasAlreadyFullyRefunded = order.paymentStatus === 'Refunded';
+  let refundRes = null;
 
   if (typeof Order.recordRefundAndClawback === 'function') {
-    await Order.recordRefundAndClawback({
-      tenantId: normalizeTenantId(order.tenantId),
+    refundRes = await Order.recordRefundAndClawback({
+      tenantId: orderTenantId,
       orderId: order._id,
       additionalRefundAmount: refundDelta.refundDeltaMinor,
       refundReference: gatewayRefundRef || '',
@@ -4262,9 +4598,12 @@ async function applyRefundAndClawbackViaSaaSModel(
       note: reason,
       session
     });
+    if (refundRes?.idempotentReplay) {
+      return refundRes.order || order;
+    }
   } else if (typeof order.recordRefundAndClawback === 'function') {
-    await order.recordRefundAndClawback({
-      tenantId: normalizeTenantId(order.tenantId),
+    refundRes = await order.recordRefundAndClawback({
+      tenantId: orderTenantId,
       orderId: order._id,
       additionalRefundAmount: refundDelta.refundDeltaMinor,
       refundReference: gatewayRefundRef || '',
@@ -4273,7 +4612,18 @@ async function applyRefundAndClawbackViaSaaSModel(
       note: reason,
       session
     });
+    if (refundRes?.idempotentReplay) {
+      return refundRes.order || order;
+    }
   } else {
+    if (
+      gatewayRefundRef &&
+      ((order.lastRefundReference && order.lastRefundReference === gatewayRefundRef) ||
+        (Array.isArray(order.refundReferences) &&
+          order.refundReferences.includes(gatewayRefundRef)))
+    ) {
+      return order;
+    }
     order.refundAmount = refundDelta.cumulativeRefundedAmount;
     order.clawbackAmount =
       (Number(order.clawbackAmount) || 0) + refundDelta.clawbackDeltaMinor;
@@ -4296,11 +4646,21 @@ async function applyRefundAndClawbackViaSaaSModel(
     } else {
       order.paymentStatus = 'PartiallyRefunded';
     }
-    if (gatewayRefundRef) order.refundReference = gatewayRefundRef;
+    if (gatewayRefundRef) {
+      order.lastRefundReference = gatewayRefundRef;
+      order.refundReferences = Array.isArray(order.refundReferences)
+        ? [...order.refundReferences, gatewayRefundRef]
+        : [gatewayRefundRef];
+    }
     await order.save(session ? { session } : undefined);
   }
 
-  if (refundDelta.isFullRefund) {
+  await clawbackCreatorEarningsForRefund(session, order, {
+    clawbackAmountMinor: refundDelta.clawbackDeltaMinor,
+    allowBalanceDeficitHold
+  });
+
+  if (refundDelta.isFullRefund && !wasAlreadyFullyRefunded) {
     await restoreStockOnly(session, order);
   }
 
@@ -4314,7 +4674,7 @@ async function applyRefundAndClawbackViaSaaSModel(
     order._id,
     req,
     {
-      tenantId: normalizeTenantId(order.tenantId),
+      tenantId: orderTenantId,
       actorRole: actorRole || 'SuperAdmin',
       actorModel: actorId ? 'Creator' : 'System',
       creatorId: order.creatorId,
@@ -4327,13 +4687,13 @@ async function applyRefundAndClawbackViaSaaSModel(
   );
 
   await triggerRefundAlert({
-    tenantId: normalizeTenantId(order.tenantId),
+    tenantId: orderTenantId,
     customerId: order.customerId,
     creatorId: order.creatorId,
     title: `${refundDelta.isFullRefund ? 'Full' : 'Partial'} Refund Issued (${order.orderNumber})`,
     message: `Refund of ${refundDelta.refundDeltaMinor} minor units processed for order ${order.orderNumber}. Reason: ${reason}`,
     severity: 'WARNING',
-    dedupKey: `refund:${order._id.toString()}:${refundDelta.cumulativeRefundedAmount}`,
+    dedupKey: `refund:${order._id.toString()}:${gatewayRefundRef || refundDelta.cumulativeRefundedAmount}`,
     metadata: {
       orderId: order._id,
       orderNumber: order.orderNumber,
@@ -4377,9 +4737,13 @@ async function restoreStockAndReleasePending(session, order) {
   const pendingToRelease = Number(order.creatorEarnings) || 0;
 
   const balanceUpdate = await Creator.updateOne(
-    { _id: order.creatorId, pendingBalance: { $gte: pendingToRelease } },
+    {
+      _id: order.creatorId,
+      tenantId: normalizeTenantId(order.tenantId),
+      pendingBalance: { $gte: pendingToRelease }
+    },
     { $inc: { pendingBalance: -pendingToRelease } },
-    session ? { session } : undefined
+    session ? { session, allowSensitiveUpdate: true } : { allowSensitiveUpdate: true }
   );
   if (balanceUpdate.modifiedCount !== 1) {
     throw new ApiError(409, 'Creator balance reconciliation failed.');
@@ -4402,7 +4766,11 @@ async function clawbackCreatorEarningsForRefund(
     return;
   }
 
-  const creator = await Creator.findById(order.creatorId).session(session);
+  const orderTenantId = normalizeTenantId(order.tenantId);
+  const creator = await Creator.findOne({
+    _id: order.creatorId,
+    tenantId: orderTenantId
+  }).session(session);
   if (!creator) {
     throw new ApiError(404, 'Creator not found during refund balance clawback.');
   }
@@ -4424,6 +4792,7 @@ async function clawbackCreatorEarningsForRefund(
 
   const filter = {
     _id: creator._id,
+    tenantId: orderTenantId,
     pendingBalance: { $gte: fromPending },
     earningsBalance: { $gte: availableFromEarnings }
   };
@@ -4437,7 +4806,7 @@ async function clawbackCreatorEarningsForRefund(
   const updated = await Creator.updateOne(
     filter,
     { $inc: inc },
-    session ? { session } : undefined
+    session ? { session, allowSensitiveUpdate: true } : { allowSensitiveUpdate: true }
   );
   if (updated.modifiedCount !== 1) {
     throw new ApiError(
@@ -4501,6 +4870,7 @@ async function applyOrderStatusTransition(
   }
 
   const earningsToSettle = Number(order.creatorEarnings) || 0;
+  const orderTenantId = normalizeTenantId(order.tenantId);
 
   if (nextStatus === 'Delivered') {
     if (order.paymentMethod === 'COD') {
@@ -4519,14 +4889,18 @@ async function applyOrderStatusTransition(
     }
 
     const balanceResult = await Creator.updateOne(
-      { _id: order.creatorId, pendingBalance: { $gte: earningsToSettle } },
+      {
+        _id: order.creatorId,
+        tenantId: orderTenantId,
+        pendingBalance: { $gte: earningsToSettle }
+      },
       {
         $inc: {
           pendingBalance: -earningsToSettle,
           earningsBalance: earningsToSettle
         }
       },
-      session ? { session } : undefined
+      session ? { session, allowSensitiveUpdate: true } : { allowSensitiveUpdate: true }
     );
     if (balanceResult.modifiedCount !== 1) {
       throw new ApiError(409, 'Creator balance reconciliation failed.');
@@ -4535,7 +4909,27 @@ async function applyOrderStatusTransition(
 
   const previousStatus = order.orderStatus;
   order.orderStatus = nextStatus;
-  await order.save(session ? { session } : undefined);
+  try {
+    await order.save(session ? { session } : undefined);
+  } catch (saveErr) {
+    if (!session && nextStatus === 'Delivered' && earningsToSettle > 0) {
+      await Creator.updateOne(
+        {
+          _id: order.creatorId,
+          tenantId: orderTenantId,
+          earningsBalance: { $gte: earningsToSettle }
+        },
+        {
+          $inc: {
+            pendingBalance: earningsToSettle,
+            earningsBalance: -earningsToSettle
+          }
+        },
+        { allowSensitiveUpdate: true }
+      ).catch(() => {});
+    }
+    throw saveErr;
+  }
 
   await writeAudit(
     session,
@@ -4579,23 +4973,23 @@ async function applyOrderStatusTransition(
 /**
  * SuperAdmin کے اختیار - صرف SuperAdmin کے پاس ہوں گے
  */
-function AdminRoleGuard(allowedRoles = ['SuperAdmin']) {
+function AdminRoleGuard(allowedRoles = ['SUPER_ADMIN']) {
   const normalizedAllowed = new Set(
-    (Array.isArray(allowedRoles) ? allowedRoles : [allowedRoles]).map((r) =>
-      String(r || '').trim().toLowerCase()
-    )
+    (Array.isArray(allowedRoles) ? allowedRoles : [allowedRoles])
+      .map((r) => normalizeCreatorRole(r))
+      .filter(Boolean)
   );
 
   return (req, res, next) => {
     try {
-      const role = String(req.creatorRole || '').trim().toLowerCase();
-      if (!role) {
+      const canonicalRole = normalizeCreatorRole(req.creatorRole);
+      if (!req.creatorRole) {
         return next(new ApiError(401, 'Authentication required.'));
       }
-      if (role === 'superadmin' || role === 'super_admin') {
+      if (canonicalRole === 'SUPER_ADMIN') {
         return next();
       }
-      if (!normalizedAllowed.has(role)) {
+      if (!canonicalRole || !normalizedAllowed.has(canonicalRole)) {
         triggerUnauthorizedAccessAlert({
           tenantId: req.creator?.tenantId || null,
           actorId: req.creatorId || null,
@@ -4619,21 +5013,22 @@ function AdminRoleGuard(allowedRoles = ['SuperAdmin']) {
   };
 }
 
-const SuperAdminOnlyGuard = AdminRoleGuard(['SuperAdmin']);
+const SuperAdminOnlyGuard = AdminRoleGuard(['SUPER_ADMIN']);
 
-function authenticateCreator(allowedRoles = ['Creator', 'Admin', 'SuperAdmin']) {
+function authenticateCreator(allowedRoles = ['CREATOR', 'ADMIN', 'SUPER_ADMIN']) {
+  const normalizedAllowed = new Set(
+    (Array.isArray(allowedRoles) ? allowedRoles : [allowedRoles])
+      .map((r) => normalizeCreatorRole(r))
+      .filter(Boolean)
+  );
+
   return async (req, res, next) => {
     try {
       const header = req.headers.authorization;
       if (!header || !header.startsWith('Bearer ')) {
         throw new ApiError(401, 'Authentication token required.');
       }
-      let decoded;
-      try {
-        decoded = jwt.verify(header.substring(7).trim(), JWT_SECRET);
-      } catch {
-        throw new ApiError(401, 'Invalid or expired token.');
-      }
+      const decoded = verifyAuthToken(header.substring(7).trim());
       if (!decoded.creatorId) {
         throw new ApiError(401, 'Invalid creator token.');
       }
@@ -4644,7 +5039,8 @@ function authenticateCreator(allowedRoles = ['Creator', 'Admin', 'SuperAdmin']) 
       if (creator.accountStatus !== 'Active') {
         throw new ApiError(403, 'Account is suspended.');
       }
-      if (!allowedRoles.includes(creator.role)) {
+      const canonicalCreatorRole = normalizeCreatorRole(creator.role);
+      if (!canonicalCreatorRole || !normalizedAllowed.has(canonicalCreatorRole)) {
         await triggerUnauthorizedAccessAlert({
           tenantId: creator.tenantId,
           actorId: creator._id,
@@ -4652,7 +5048,7 @@ function authenticateCreator(allowedRoles = ['Creator', 'Admin', 'SuperAdmin']) 
           path: req.originalUrl,
           method: req.method,
           ipAddress: req.ip,
-          reason: `Role ${creator.role} not in [${allowedRoles.join(', ')}]`
+          reason: `Role ${creator.role} not in [${Array.from(normalizedAllowed).join(', ')}]`
         });
         throw new ApiError(403, 'Insufficient permissions.');
       }
@@ -4666,13 +5062,13 @@ function authenticateCreator(allowedRoles = ['Creator', 'Admin', 'SuperAdmin']) 
         throw new ApiError(401, 'Session revoked. Login again.');
       }
 
-      if (isCreatorRole(creator.role)) {
+      if (isCreatorRole(canonicalCreatorRole)) {
         await enforceSubscriptionExpiryAndNotify(creator);
       }
 
       req.creator = creator;
       req.creatorId = creator._id;
-      req.creatorRole = creator.role;
+      req.creatorRole = canonicalCreatorRole;
       next();
     } catch (error) {
       next(error);
@@ -4686,12 +5082,7 @@ async function authenticateCustomer(req, res, next) {
     if (!header || !header.startsWith('Bearer ')) {
       throw new ApiError(401, 'Authentication token required.');
     }
-    let decoded;
-    try {
-      decoded = jwt.verify(header.substring(7).trim(), JWT_SECRET);
-    } catch {
-      throw new ApiError(401, 'Invalid or expired token.');
-    }
+    const decoded = verifyAuthToken(header.substring(7).trim());
     if (!decoded.customerId) {
       throw new ApiError(401, 'Invalid customer token.');
     }
@@ -4716,6 +5107,66 @@ async function authenticateCustomer(req, res, next) {
   }
 }
 
+async function resolveAuthenticatedActorFromBearer(req) {
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith('Bearer ')) {
+    throw new ApiError(401, 'Authentication token required.');
+  }
+  const decoded = verifyAuthToken(header.substring(7).trim());
+
+  if (decoded.creatorId) {
+    const creator = await Creator.findById(decoded.creatorId);
+    if (!creator || creator.isDeleted) {
+      throw new ApiError(401, 'Creator account unavailable.');
+    }
+    if (creator.accountStatus !== 'Active') {
+      throw new ApiError(403, 'Account is suspended.');
+    }
+    if (!creator.isVerified) {
+      throw new ApiError(403, 'Account is awaiting verification.');
+    }
+    if (
+      !Number.isSafeInteger(decoded.tokenVersion) ||
+      decoded.tokenVersion !== creator.tokenVersion
+    ) {
+      throw new ApiError(401, 'Session revoked. Login again.');
+    }
+    const role = normalizeCreatorRole(creator.role);
+    return {
+      type: 'Creator',
+      doc: creator,
+      actorId: creator._id,
+      role,
+      tenantId: normalizeTenantId(creator.tenantId)
+    };
+  }
+
+  if (decoded.customerId) {
+    const customer = await Customer.findById(decoded.customerId);
+    if (!customer || customer.isDeleted) {
+      throw new ApiError(401, 'Customer account unavailable.');
+    }
+    if (customer.accountStatus !== 'Active') {
+      throw new ApiError(403, 'Customer account is suspended.');
+    }
+    if (
+      !Number.isSafeInteger(decoded.tokenVersion) ||
+      decoded.tokenVersion !== customer.tokenVersion
+    ) {
+      throw new ApiError(401, 'Session revoked. Login again.');
+    }
+    return {
+      type: 'Customer',
+      doc: customer,
+      actorId: customer._id,
+      role: 'CUSTOMER',
+      tenantId: normalizeTenantId(customer.tenantId)
+    };
+  }
+
+  throw new ApiError(401, 'Invalid token payload.');
+}
+
 // ==================================================
 // PART 4: EXPRESS APP, ROUTES & SERVER LIFECYCLE
 // ==================================================
@@ -4728,7 +5179,23 @@ if (NODE_ENV === 'production') {
   app.set('trust proxy', TRUST_PROXY_HOPS);
 }
 
-app.use(helmet());
+if (NODE_ENV === 'production') {
+  app.use(helmet());
+} else {
+  const aiStudioPreviewOrigin =
+    process.env.AI_STUDIO_PREVIEW_ORIGIN || 'https://aistudio.google.com';
+  app.use(
+    helmet({
+      xFrameOptions: false,
+      contentSecurityPolicy: {
+        directives: {
+          ...helmet.contentSecurityPolicy.getDefaultDirectives(),
+          'frame-ancestors': ["'self'", aiStudioPreviewOrigin]
+        }
+      }
+    })
+  );
+}
 app.use(
   cors({
     origin(origin, callback) {
@@ -4838,38 +5305,238 @@ app.post(
       const obj = event.data.object;
 
       if (event.type === 'refund.created' || event.type === 'refund.updated') {
-        const paymentIntentId = obj.payment_intent;
-        const orderId = obj.metadata?.orderId;
-        const order = paymentIntentId
-          ? await Order.findOne({ paymentReference: paymentIntentId })
-          : orderId && validObjectId(orderId)
-            ? await Order.findById(orderId)
-            : null;
+        const rawPaymentIntentId =
+          typeof obj.payment_intent === 'string' ? obj.payment_intent.trim() : '';
+        const rawMetaOrderId =
+          typeof obj.metadata?.orderId === 'string'
+            ? obj.metadata.orderId.trim()
+            : '';
+        const rawMetaTenantId =
+          typeof obj.metadata?.tenantId === 'string' && obj.metadata.tenantId.trim()
+            ? normalizeTenantId(obj.metadata.tenantId)
+            : '';
+
+        let order = null;
+        if (rawMetaOrderId) {
+          if (!validObjectId(rawMetaOrderId)) {
+            await markWebhookEventCompleted('STRIPE', claimedEventId);
+            return res.json({
+              received: true,
+              ignored: 'invalid_refund_order_metadata'
+            });
+          }
+
+          const candidateOrder = await Order.findById(rawMetaOrderId);
+          if (!candidateOrder) {
+            await markWebhookEventCompleted('STRIPE', claimedEventId);
+            return res.json({
+              received: true,
+              ignored: 'refund_order_not_found'
+            });
+          }
+
+          const orderTenantId = normalizeTenantId(candidateOrder.tenantId);
+          if (rawMetaTenantId && orderTenantId !== rawMetaTenantId) {
+            await triggerSecurityAlert({
+              tenantId: orderTenantId,
+              title: 'Cross-Tenant Stripe Refund Rejected',
+              message: `Stripe refund webhook metadata tenantId (${rawMetaTenantId}) does not match order ${candidateOrder._id.toString()} tenant (${orderTenantId}).`,
+              dedupKey: `stripe-refund-cross-tenant:${candidateOrder._id.toString()}:${rawMetaTenantId}`,
+              metadata: {
+                orderId: candidateOrder._id.toString(),
+                metadataTenantId: rawMetaTenantId,
+                orderTenantId,
+                paymentIntentId: rawPaymentIntentId
+              }
+            });
+            throw new ApiError(403, 'Cross-tenant refund metadata rejected.');
+          }
+
+          if (
+            rawPaymentIntentId &&
+            candidateOrder.paymentReference &&
+            String(candidateOrder.paymentReference).trim() !== rawPaymentIntentId
+          ) {
+            await triggerSecurityAlert({
+              tenantId: orderTenantId,
+              title: 'Stripe Refund Payment Intent Mismatch',
+              message: `Stripe refund webhook payment_intent (${rawPaymentIntentId}) does not match order ${candidateOrder._id.toString()} paymentReference.`,
+              dedupKey: `stripe-refund-pi-mismatch:${candidateOrder._id.toString()}:${rawPaymentIntentId}`,
+              metadata: {
+                orderId: candidateOrder._id.toString(),
+                paymentIntentId: rawPaymentIntentId
+              }
+            });
+            throw new ApiError(
+              403,
+              'Refund payment intent does not match target order.'
+            );
+          }
+
+          order = candidateOrder;
+        } else if (rawPaymentIntentId) {
+          const fallbackQuery = Order.find({
+            paymentReference: rawPaymentIntentId
+          });
+          const candidates = Array.isArray(fallbackQuery)
+            ? fallbackQuery.slice(0, 2)
+            : typeof fallbackQuery?.limit === 'function'
+              ? await fallbackQuery.limit(2)
+              : await fallbackQuery;
+
+          if (Array.isArray(candidates) && candidates.length > 1) {
+            await triggerWebhookFailureAlert({
+              provider: 'STRIPE',
+              eventId: claimedEventId,
+              reason: `Ambiguous multi-vendor Stripe refund webhook missing metadata.orderId for payment_intent ${rawPaymentIntentId}.`
+            });
+            await markWebhookEventCompleted('STRIPE', claimedEventId);
+            return res.json({
+              received: true,
+              ignored: 'ambiguous_multi_vendor_refund'
+            });
+          }
+
+          if (Array.isArray(candidates) && candidates.length === 1) {
+            const candidateOrder = candidates[0];
+            const orderTenantId = normalizeTenantId(candidateOrder.tenantId);
+            if (rawMetaTenantId && orderTenantId !== rawMetaTenantId) {
+              await triggerSecurityAlert({
+                tenantId: orderTenantId,
+                title: 'Cross-Tenant Stripe Refund Rejected',
+                message: `Stripe refund webhook metadata tenantId (${rawMetaTenantId}) does not match order ${candidateOrder._id.toString()} tenant (${orderTenantId}).`,
+                dedupKey: `stripe-refund-cross-tenant:${candidateOrder._id.toString()}:${rawMetaTenantId}`,
+                metadata: {
+                  orderId: candidateOrder._id.toString(),
+                  metadataTenantId: rawMetaTenantId,
+                  orderTenantId,
+                  paymentIntentId: rawPaymentIntentId
+                }
+              });
+              throw new ApiError(403, 'Cross-tenant refund metadata rejected.');
+            }
+            order = candidateOrder;
+          }
+        }
 
         if (order && obj.status === 'succeeded') {
+          const resolvedTenantId = normalizeTenantId(order.tenantId);
           const rawMinor = Number(obj.amount);
           const refundedMinor = Number.isSafeInteger(rawMinor)
             ? Math.round(rawMinor / STRIPE_AMOUNT_MULTIPLIER)
             : 0;
-          const existingRefunded = getOrderRefundedMinor(order);
-          if (refundedMinor > 0 && refundedMinor > existingRefunded) {
-            const requestedDelta = refundedMinor - existingRefunded;
-            const refundDelta = computeRefundDeltaMinor(order, {
-              requestedRefundAmountMinor: requestedDelta
-            });
-            await withTransaction(async (session) => {
-              const freshOrder = await Order.findById(order._id).session(session);
-              if (!freshOrder || freshOrder.paymentStatus === 'Refunded') return;
-              await applyRefundAndClawbackViaSaaSModel(session, freshOrder, {
-                refundDelta,
-                gatewayRefundRef: obj.id || freshOrder.refundReference,
-                reason: obj.metadata?.refundReason || 'Stripe webhook refund settled',
-                actorId: null,
-                actorRole: 'System',
-                req,
-                allowBalanceDeficitHold: true
+          const refundRef = String(obj.id || effectiveEventId || '').trim();
+          const alreadyTrackedOnSnapshot =
+            Boolean(refundRef) &&
+            ((order.lastRefundReference && order.lastRefundReference === refundRef) ||
+              (Array.isArray(order.refundReferences) &&
+                order.refundReferences.includes(refundRef)));
+
+          if (refundedMinor > 0 && !alreadyTrackedOnSnapshot) {
+            const webhookLockToken = `wh_${crypto.randomBytes(12).toString('hex')}`;
+            const staleBefore = new Date(Date.now() - 5 * 60 * 1000);
+            const lockedSnapshot = await Order.findOneAndUpdate(
+              {
+                _id: order._id,
+                tenantId: resolvedTenantId,
+                $or: [
+                  { refundInProgress: { $ne: true } },
+                  { refundLockedAt: { $lt: staleBefore } }
+                ]
+              },
+              {
+                $set: {
+                  refundInProgress: true,
+                  refundLockToken: webhookLockToken,
+                  refundLockedAt: new Date()
+                }
+              },
+              { new: true }
+            ).lean();
+
+            if (!lockedSnapshot) {
+              if (claimedEventId) {
+                await releaseWebhookEventIdempotency('STRIPE', claimedEventId);
+                claimedEventId = '';
+              }
+              throw new ApiError(
+                409,
+                'Another refund request is already in progress for this order.'
+              );
+            }
+
+            try {
+              await withTransaction(async (session) => {
+                const freshOrder = await Order.findById(order._id).session(session);
+                if (
+                  !freshOrder ||
+                  normalizeTenantId(freshOrder.tenantId) !== resolvedTenantId ||
+                  freshOrder.paymentStatus === 'Refunded'
+                ) {
+                  return;
+                }
+                const existingRefs = Array.isArray(freshOrder.refundReferences)
+                  ? freshOrder.refundReferences
+                  : [];
+                if (
+                  refundRef &&
+                  ((freshOrder.lastRefundReference &&
+                    freshOrder.lastRefundReference === refundRef) ||
+                    existingRefs.includes(refundRef))
+                ) {
+                  return;
+                }
+                if (SettlementLedger && refundRef) {
+                  const ledgerQuery = SettlementLedger.findOne({
+                    tenantId: resolvedTenantId,
+                    orderId: freshOrder._id,
+                    idempotencyKey: `refund:${freshOrder._id.toString()}:${refundRef}:customer-refund`
+                  });
+                  if (session) ledgerQuery.session(session);
+                  if (await ledgerQuery) {
+                    return;
+                  }
+                }
+
+                const existingRefunded = getOrderRefundedMinor(freshOrder);
+                const maxRefundableBase = Math.max(
+                  0,
+                  (Number(freshOrder.totalAmount) || 0) -
+                    (RETAIN_DELIVERY_ON_PRE_DELIVERY_REFUND
+                      ? Number(freshOrder.deliveryCharges) || 0
+                      : 0)
+                );
+                const remainingRefundable = Math.max(0, maxRefundableBase - existingRefunded);
+                const appliedDeltaMinor = Math.min(refundedMinor, remainingRefundable);
+                if (appliedDeltaMinor <= 0) {
+                  return;
+                }
+
+                const refundDelta = computeRefundDeltaMinor(freshOrder, {
+                  requestedRefundAmountMinor: appliedDeltaMinor
+                });
+                await applyRefundAndClawbackViaSaaSModel(session, freshOrder, {
+                  refundDelta,
+                  gatewayRefundRef: refundRef || freshOrder.lastRefundReference || '',
+                  reason: obj.metadata?.refundReason || 'Stripe webhook refund settled',
+                  actorId: null,
+                  actorRole: 'System',
+                  req,
+                  allowBalanceDeficitHold: true
+                });
               });
-            });
+            } finally {
+              await Order.updateOne(
+                { _id: order._id, refundLockToken: webhookLockToken },
+                {
+                  $set: {
+                    refundInProgress: false,
+                    refundLockToken: '',
+                    refundLockedAt: null
+                  }
+                }
+              ).catch(() => {});
+            }
           }
         }
         await markWebhookEventCompleted('STRIPE', claimedEventId);
@@ -5065,7 +5732,7 @@ app.post('/api/creator/signup', authLimiter, async (req, res, next) => {
       email: input.email,
       phone: input.phone,
       passwordHash: await bcrypt.hash(input.password, 12),
-      role: 'Creator',
+      role: 'CREATOR',
       accountStatus: 'Pending',
       isVerified: false,
       subscription: {
@@ -5143,7 +5810,11 @@ app.post('/api/creator/login', authLimiter, async (req, res, next) => {
       { creatorId: creator._id.toString(), tokenVersion: creator.tokenVersion },
       '1d'
     );
-    res.json({ message: 'Login successful.', token, role: creator.role });
+    res.json({
+      message: 'Login successful.',
+      token,
+      role: normalizeCreatorRole(creator.role) || creator.role
+    });
   } catch (error) {
     next(error);
   }
@@ -5251,8 +5922,9 @@ app.post('/api/customer/login', authLimiter, async (req, res, next) => {
 app.post('/api/customer/logout', authenticateCustomer, async (req, res, next) => {
   try {
     await Customer.updateOne(
-      { _id: req.customerId },
-      { $inc: { tokenVersion: 1 } }
+      { _id: req.customerId, tenantId: normalizeTenantId(req.customer.tenantId) },
+      { $inc: { tokenVersion: 1 } },
+      { allowSensitiveUpdate: true }
     );
     await writeAudit(
       null,
@@ -5291,7 +5963,7 @@ app.post('/api/auth/forgot-password', authLimiter, async (req, res, next) => {
     const userDoc = await Model.findOne({
       email: normalizedEmail,
       isDeleted: false
-    });
+    }).select('+otpCooldownUntil');
 
     const genericResponse = {
       message:
@@ -5375,7 +6047,7 @@ app.post('/api/auth/reset-password', authLimiter, async (req, res, next) => {
         email: normalizedEmail,
         isDeleted: false
       })
-        .select('+passwordHash')
+        .select('+passwordHash +resetPasswordTokenHash +resetPasswordExpiresAt')
         .session(session);
       if (!userDoc || userDoc.accountStatus !== 'Active') {
         throw new ApiError(400, 'Invalid or expired reset token.');
@@ -5393,8 +6065,9 @@ app.post('/api/auth/reset-password', authLimiter, async (req, res, next) => {
       }
 
       userDoc.passwordHash = await bcrypt.hash(newPassword, 12);
-      userDoc.resetPasswordTokenHash = undefined;
-      userDoc.resetPasswordExpiresAt = undefined;
+      userDoc.resetPasswordTokenHash = null;
+      userDoc.resetPasswordExpiresAt = null;
+      userDoc.lastPasswordChangedAt = new Date();
       userDoc.tokenVersion = (userDoc.tokenVersion || 0) + 1;
       await userDoc.save(session ? { session } : undefined);
 
@@ -5445,7 +6118,7 @@ app.post('/api/admin/login', authLimiter, async (req, res, next) => {
     const admin = await Creator.findOne({
       email: email.trim().toLowerCase(),
       isDeleted: false,
-      role: { $in: ['Admin', 'SuperAdmin'] }
+      role: { $in: expandRoleQueryValues(['ADMIN', 'SUPER_ADMIN']) }
     }).select('+passwordHash');
     if (
       !admin ||
@@ -5475,7 +6148,11 @@ app.post('/api/admin/login', authLimiter, async (req, res, next) => {
       { creatorId: admin._id.toString(), tokenVersion: admin.tokenVersion },
       '1d'
     );
-    res.json({ message: 'Admin login successful.', token, role: admin.role });
+    res.json({
+      message: 'Admin login successful.',
+      token,
+      role: normalizeCreatorRole(admin.role) || admin.role
+    });
   } catch (error) {
     next(error);
   }
@@ -5484,8 +6161,9 @@ app.post('/api/admin/login', authLimiter, async (req, res, next) => {
 app.post('/api/auth/logout', authenticateCreator(), async (req, res, next) => {
   try {
     await Creator.updateOne(
-      { _id: req.creatorId },
-      { $inc: { tokenVersion: 1 } }
+      { _id: req.creatorId, tenantId: normalizeTenantId(req.creator.tenantId) },
+      { $inc: { tokenVersion: 1 } },
+      { allowSensitiveUpdate: true }
     );
     res.json({ message: 'Logged out successfully.' });
   } catch (error) {
@@ -5531,7 +6209,7 @@ app.post(
         email: email.trim().toLowerCase(),
         phone: cleanPhone,
         passwordHash: await bcrypt.hash(password, 12),
-        role: 'Admin',
+        role: 'ADMIN',
         isVerified: true,
         accountStatus: 'Active'
       });
@@ -5548,7 +6226,7 @@ app.post(
           actorRole: 'SuperAdmin',
           actorModel: 'Creator',
           targetUserId: adminDoc._id,
-          newRole: 'Admin'
+          newRole: 'ADMIN'
         }
       );
 
@@ -5558,7 +6236,7 @@ app.post(
           id: adminDoc._id,
           email: adminDoc.email,
           ownerName: adminDoc.ownerName,
-          role: adminDoc.role,
+          role: normalizeCreatorRole(adminDoc.role) || adminDoc.role,
           tenantId: adminDoc.tenantId
         }
       });
@@ -5581,17 +6259,18 @@ app.patch(
         throw new ApiError(400, 'Invalid user ID.');
       }
       const { role } = req.body || {};
-      if (!['Creator', 'Admin', 'SuperAdmin'].includes(role)) {
+      const canonicalRole = normalizeCreatorRole(role);
+      if (!canonicalRole) {
         throw new ApiError(400, 'Role must be Creator, Admin, or SuperAdmin.');
       }
-      if (String(req.params.id) === String(req.creatorId) && role !== 'SuperAdmin') {
+      if (String(req.params.id) === String(req.creatorId) && canonicalRole !== 'SUPER_ADMIN') {
         throw new ApiError(400, 'SuperAdmin cannot demote self.');
       }
 
       const target = await Creator.findOneAndUpdate(
         { _id: req.params.id, isDeleted: false },
         {
-          $set: { role, isVerified: true, accountStatus: 'Active' },
+          $set: { role: canonicalRole, isVerified: true, accountStatus: 'Active' },
           $inc: { tokenVersion: 1 }
         },
         { new: true, runValidators: true, allowSensitiveUpdate: true }
@@ -5613,7 +6292,7 @@ app.patch(
           actorRole: 'SuperAdmin',
           actorModel: 'Creator',
           targetUserId: target._id,
-          newRole: role
+          newRole: canonicalRole
         }
       );
 
@@ -5622,9 +6301,9 @@ app.patch(
         actorId: req.creatorId,
         creatorId: target._id,
         title: 'User Role Changed',
-        message: `User ${target.email} role was updated to ${role} by SuperAdmin.`,
-        dedupKey: `role-chg:${target._id.toString()}:${role}`,
-        metadata: { targetUserId: target._id, newRole: role }
+        message: `User ${target.email} role was updated to ${canonicalRole} by SuperAdmin.`,
+        dedupKey: `role-chg:${target._id.toString()}:${canonicalRole}`,
+        metadata: { targetUserId: target._id, newRole: canonicalRole }
       });
 
       res.json({ message: 'User role updated.', user: target });
@@ -5648,7 +6327,7 @@ app.delete(
       }
 
       const removed = await Creator.findOneAndUpdate(
-        { _id: req.params.id, role: 'Admin', isDeleted: false },
+        { _id: req.params.id, role: { $in: expandRoleQueryValues(['ADMIN']) }, isDeleted: false },
         {
           $set: { isDeleted: true, accountStatus: 'Suspended' },
           $inc: { tokenVersion: 1 }
@@ -5765,7 +6444,7 @@ app.patch(
         throw new ApiError(400, 'Invalid creator ID.');
       }
       const creator = await Creator.findOneAndUpdate(
-        { _id: req.params.id, role: 'Creator', isDeleted: false },
+        { _id: req.params.id, role: { $in: expandRoleQueryValues(['CREATOR']) }, isDeleted: false },
         { $set: { isVerified: true, accountStatus: 'Active' } },
         { new: true, runValidators: true, allowSensitiveUpdate: true }
       ).select('-passwordHash -tokenVersion -refreshTokenJti');
@@ -5956,8 +6635,13 @@ app.post(
         }
 
         if (action === 'CANCEL_AND_RESTORE') {
-          if (order.paymentStatus === 'Paid') {
-            throw new ApiError(400, 'Paid order requires refund before cancellation.');
+          if (
+            order.paymentStatus === 'Paid' ||
+            order.paymentStatus === 'PartiallyRefunded' ||
+            order.paymentStatus === 'Refunded' ||
+            (Number(order.refundAmount) || 0) > 0
+          ) {
+            throw new ApiError(400, 'Paid or refunded order requires refund accounting and cannot be cancelled via recovery.');
           }
           if (order.orderStatus !== 'Cancelled') {
             if (order.paymentMethod === 'COD') {
@@ -5988,28 +6672,10 @@ app.post(
         }
 
         if (action === 'DELETE_DELIVERED') {
-          if (order.orderStatus !== 'Delivered') {
-            throw new ApiError(400, 'DELETE_DELIVERED applies to Delivered orders.');
-          }
-          const deletedId = order._id;
-          await order.deleteOne(session ? { session } : undefined);
-          await writeAudit(
-            session,
-            req.creatorId,
-            'SUPERADMIN_DELETE_DELIVERED_ORDER',
-            'Order',
-            deletedId,
-            req,
-            {
-              tenantId: normalizeTenantId(order.tenantId),
-              actorRole: 'SuperAdmin',
-              actorModel: 'Creator',
-              creatorId: order.creatorId,
-              orderNumber: order.orderNumber,
-              reason: cleanReason
-            }
+          throw new ApiError(
+            403,
+            'Physical deletion of financial Order records is forbidden.'
           );
-          return { deletedOrderId: deletedId, action };
         }
       });
 
@@ -6029,7 +6695,7 @@ app.get('/api/store/:slug', async (req, res, next) => {
 
     const creator = await Creator.findOne({
       storeSlug: cleanSlug,
-      role: 'Creator',
+      role: { $in: expandRoleQueryValues(['CREATOR']) },
       isDeleted: false,
       isVerified: true,
       accountStatus: 'Active'
@@ -6550,7 +7216,9 @@ app.post(
 
       const isVerifiedPaid =
         matched?.status === 'PAID' ||
-        req.creator.subscription?.lastPaymentIntentId === ref;
+        req.creator.subscription?.lastPaymentIntentId === ref ||
+        (Boolean(req.creator.subscription?.paymentVerified) &&
+          req.creator.subscription?.paymentReference === ref);
 
       res.json({
         paymentReference: ref,
@@ -6610,7 +7278,7 @@ app.patch(
       const updated = await withTransaction(async (session) => {
         const creator = await Creator.findOne({
           _id: req.params.id,
-          role: 'Creator',
+          role: { $in: expandRoleQueryValues(['CREATOR']) },
           isDeleted: false
         }).session(session);
         if (!creator) {
@@ -6621,15 +7289,32 @@ app.patch(
         const now = new Date();
         const expiresAt =
           days > 0 ? new Date(now.getTime() + days * 24 * 60 * 60 * 1000) : null;
+        const adminGrantRef = `ADMIN_GRANT_${req.creatorId.toString()}`;
+        const existingSub =
+          creator.subscription && typeof creator.subscription.toObject === 'function'
+            ? creator.subscription.toObject()
+            : { ...(creator.subscription || {}) };
 
         creator.subscription = {
+          ...existingSub,
           planCode,
           status: 'ACTIVE',
           startedAt: creator.subscription?.startedAt || now,
+          lastRenewedAt: now,
           renewedAt: now,
           expiresAt,
-          lastPaymentIntentId: `ADMIN_GRANT_${req.creatorId.toString()}`,
-          lastPaymentMethod: 'ADMIN_GRANT'
+          durationDays: days > 0 ? days : null,
+          paymentReference: adminGrantRef,
+          lastPaymentIntentId: adminGrantRef,
+          lastPaymentMethod: 'ADMIN_GRANT',
+          lastPaymentStatus: 'ADMIN_GRANT',
+          lastActionType: 'ADMIN_OVERRIDE',
+          paymentVerified: true,
+          paymentVerifiedAt: now,
+          paymentVerifiedBy: req.creatorId,
+          pendingPlanCode: null,
+          pendingPlanStatus: 'NONE',
+          pendingPaymentMethod: null
         };
 
         await creator.save(session ? { session } : undefined);
@@ -6721,8 +7406,11 @@ app.put(
         throw new ApiError(400, 'bankName is required for BANK_TRANSFER.');
       }
 
-      const updated = await Creator.findByIdAndUpdate(
-        req.creatorId,
+      const creatorTenantId = resolveStrictPayoutTenantId(req.creator);
+      await assertPayoutTenantScope(req, creatorTenantId);
+
+      const updated = await Creator.findOneAndUpdate(
+        { _id: req.creatorId, tenantId: creatorTenantId },
         {
           $set: {
             payoutMethod: {
@@ -6743,6 +7431,9 @@ app.put(
       ).select(
         'payoutMethod earningsBalance pendingBalance payoutLockedBalance refundHoldBalance'
       );
+      if (!updated) {
+        throw new ApiError(404, 'Creator not found in tenant scope.');
+      }
 
       await writeAudit(
         null,
@@ -6752,7 +7443,7 @@ app.put(
         req.creatorId,
         req,
         {
-          tenantId: normalizeTenantId(req.creator.tenantId),
+          tenantId: creatorTenantId,
           actorRole: 'Creator',
           actorModel: 'Creator',
           creatorId: req.creatorId,
@@ -6772,8 +7463,48 @@ app.post(
   authenticateCreator(['Creator']),
   requirePlanFeature('payouts'),
   async (req, res, next) => {
+    let clientIdempotencyKey = '';
+    let requestedAmountMinor = null;
+    let creatorTenantId = '';
+
     try {
-      const { amount } = req.body || {};
+      creatorTenantId = resolveStrictPayoutTenantId(req.creator);
+      await assertPayoutTenantScope(req, creatorTenantId);
+
+      const { amount, idempotencyKey: bodyIdempotencyKey } = req.body || {};
+      const headerIdempotencyKey = req.headers?.['idempotency-key'];
+      const hasHeaderKey =
+        typeof headerIdempotencyKey === 'string' && headerIdempotencyKey.trim() !== '';
+      const hasBodyKey =
+        typeof bodyIdempotencyKey === 'string' && bodyIdempotencyKey.trim() !== '';
+
+      if (hasHeaderKey && hasBodyKey && headerIdempotencyKey.trim() !== bodyIdempotencyKey.trim()) {
+        throw new ApiError(400, 'Conflicting idempotencyKey values in request.');
+      }
+
+      if (
+        (headerIdempotencyKey !== undefined && typeof headerIdempotencyKey !== 'string') ||
+        (bodyIdempotencyKey !== undefined && typeof bodyIdempotencyKey !== 'string')
+      ) {
+        throw new ApiError(400, 'idempotencyKey must be a string.');
+      }
+
+      const providedKey = hasHeaderKey
+        ? headerIdempotencyKey.trim()
+        : hasBodyKey
+          ? bodyIdempotencyKey.trim()
+          : '';
+
+      if (providedKey) {
+        if (providedKey.length < 8 || providedKey.length > 160 || /[\u0000-\u001F\u007F]/.test(providedKey)) {
+          throw new ApiError(
+            400,
+            'idempotencyKey must be between 8 and 160 printable characters.'
+          );
+        }
+        clientIdempotencyKey = providedKey;
+      }
+
       const amountMinor = safeInteger(amount, MIN_PAYOUT_AMOUNT_MINOR)
         ? amount
         : typeof amount === 'number' && amount >= MIN_PAYOUT_AMOUNT_MINOR / MINOR_UNIT_FACTOR
@@ -6786,9 +7517,35 @@ app.post(
           `Payout amount must be a safe integer of at least ${MIN_PAYOUT_AMOUNT_MINOR} minor units.`
         );
       }
+      requestedAmountMinor = amountMinor;
 
-      const payout = await withTransaction(async (session) => {
-        const creator = await Creator.findById(req.creatorId).session(session);
+      const resolvedIdempotencyKey =
+        clientIdempotencyKey || `payout-${req.creatorId.toString()}-${crypto.randomUUID()}`;
+
+      const outcome = await withTransaction(async (session) => {
+        if (clientIdempotencyKey) {
+          const existingByKey = await Payout.findOne({
+            tenantId: creatorTenantId,
+            idempotencyKey: clientIdempotencyKey
+          }).session(session);
+          if (existingByKey) {
+            if (
+              String(existingByKey.creatorId) !== String(req.creatorId) ||
+              resolvePayoutAmountMinor(existingByKey) !== amountMinor
+            ) {
+              throw new ApiError(
+                409,
+                'Idempotency key already used for a different payout request.'
+              );
+            }
+            return { payout: existingByKey, idempotentReplay: true };
+          }
+        }
+
+        const creator = await Creator.findOne({
+          _id: req.creatorId,
+          tenantId: creatorTenantId
+        }).session(session);
         if (!creator) {
           throw new ApiError(404, 'Creator not found.');
         }
@@ -6800,8 +7557,8 @@ app.post(
         }
         const resolvedAccount =
           creator.payoutMethod?.methodType === 'BANK_TRANSFER'
-            ? creator.payoutMethod?.ibanOrAccount
-            : creator.payoutMethod?.mobileAccount;
+            ? String(creator.payoutMethod?.ibanOrAccount || '').trim().toUpperCase()
+            : String(creator.payoutMethod?.mobileAccount || '').trim();
         if (!creator.payoutMethod?.methodType || !resolvedAccount) {
           throw new ApiError(
             400,
@@ -6809,9 +7566,60 @@ app.post(
           );
         }
 
+        const accountTitle = String(creator.payoutMethod?.accountTitle || '').trim();
+        const bankName = String(creator.payoutMethod?.bankName || '').trim();
+        if (accountTitle.length < 2) {
+          throw new ApiError(
+            400,
+            'Configured payout method is missing a valid account holder title.'
+          );
+        }
+        if (creator.payoutMethod.methodType === 'BANK_TRANSFER') {
+          if (bankName.length < 2 || !/^[A-Z0-9]{8,34}$/i.test(resolvedAccount.replace(/\s+/g, ''))) {
+            throw new ApiError(
+              400,
+              'Configured bank payout method details are invalid. Please update payout method.'
+            );
+          }
+        } else if (!/^(03\d{9}|923\d{9})$/.test(resolvedAccount.replace(/[\s-]/g, ''))) {
+          throw new ApiError(
+            400,
+            `Configured ${creator.payoutMethod.methodType} mobile account is invalid. Please update payout method.`
+          );
+        }
+
+        const resolvedSub = resolveEffectiveSubscription(creator);
+        const planPerms =
+          typeof Payout.getPlanPermissions === 'function'
+            ? Payout.getPlanPermissions(resolvedSub.effectivePlanCode)
+            : null;
+        if (
+          planPerms &&
+          Number.isSafeInteger(planPerms.maxSinglePayoutMinor) &&
+          amountMinor > planPerms.maxSinglePayoutMinor
+        ) {
+          throw new ApiError(
+            400,
+            `Payout amount (${amountMinor}) exceeds maximum single payout limit (${planPerms.maxSinglePayoutMinor}) for ${resolvedSub.effectivePlanCode} plan.`
+          );
+        }
+        const effectiveMinPayoutMinor = planPerms
+          ? planPerms.allowCustomMinimumThreshold
+            ? Math.max(MIN_PAYOUT_AMOUNT_MINOR, planPerms.minPayoutMinor)
+            : planPerms.minPayoutMinor
+          : MIN_PAYOUT_AMOUNT_MINOR;
+
+        if (amountMinor < effectiveMinPayoutMinor) {
+          throw new ApiError(
+            400,
+            `Payout amount must be at least ${effectiveMinPayoutMinor} minor units for your plan.`
+          );
+        }
+
         const existingPending = await Payout.countDocuments({
+          tenantId: creatorTenantId,
           creatorId: creator._id,
-          status: { $in: ['Pending', 'Processing'] }
+          status: { $in: ACTIVE_PAYOUT_QUERY_STATUSES }
         }).session(session);
         if (existingPending > 0) {
           throw new ApiError(
@@ -6821,9 +7629,13 @@ app.post(
         }
 
         const debit = await Creator.updateOne(
-          { _id: creator._id, earningsBalance: { $gte: amountMinor } },
+          {
+            _id: creator._id,
+            tenantId: creatorTenantId,
+            earningsBalance: { $gte: amountMinor }
+          },
           { $inc: { earningsBalance: -amountMinor, payoutLockedBalance: amountMinor } },
-          session ? { session } : undefined
+          { allowSensitiveUpdate: true, ...(session ? { session } : {}) }
         );
         if (debit.modifiedCount !== 1) {
           throw new ApiError(
@@ -6832,74 +7644,149 @@ app.post(
           );
         }
 
-        const created = session
-          ? await Payout.create(
-              [
-                {
-                  creatorId: creator._id,
-                  amount: amountMinor,
-                  methodSnapshot: {
-                    methodType: creator.payoutMethod.methodType,
-                    accountTitle: creator.payoutMethod.accountTitle,
-                    accountNumber: resolvedAccount,
-                    bankName: creator.payoutMethod.bankName || ''
-                  },
-                  status: 'Pending'
-                }
-              ],
-              { session }
-            )
-          : [
-              await Payout.create({
-                creatorId: creator._id,
-                amount: amountMinor,
-                methodSnapshot: {
-                  methodType: creator.payoutMethod.methodType,
-                  accountTitle: creator.payoutMethod.accountTitle,
-                  accountNumber: resolvedAccount,
-                  bankName: creator.payoutMethod.bankName || ''
-                },
-                status: 'Pending'
-              })
-            ];
-
-        await writeAudit(
-          session,
-          req.creatorId,
-          'REQUEST_PAYOUT',
-          'Payout',
-          created[0]._id,
-          req,
-          {
-            tenantId: normalizeTenantId(creator.tenantId),
-            actorRole: 'Creator',
-            actorModel: 'Creator',
-            creatorId: creator._id,
-            amount: amountMinor,
-            methodType: creator.payoutMethod.methodType
-          }
-        );
-
-        await triggerPayoutAlert({
-          tenantId: normalizeTenantId(creator.tenantId),
+        const payoutPayload = {
+          tenantId: creatorTenantId,
           creatorId: creator._id,
-          title: 'Payout Request Submitted',
-          message: `Withdrawal request of ${amountMinor} minor units via ${creator.payoutMethod.methodType} submitted for approval.`,
-          severity: 'INFO',
-          dedupKey: `payout-req:${created[0]._id.toString()}`,
-          metadata: {
-            payoutId: created[0]._id,
-            amount: amountMinor,
-            methodType: creator.payoutMethod.methodType
+          planContext: {
+            subscriptionPlan: resolvedSub.configuredPlanCode,
+            effectivePlan: resolvedSub.effectivePlanCode,
+            subscriptionExpiresAt: resolvedSub.expiresAt || null,
+            subscriptionExpired: Boolean(resolvedSub.isExpired),
+            requestedFeatures: ['BASIC_PAYOUT']
           },
-          session
-        });
+          amountMinor,
+          currencyUnit: 'PKR_MINOR',
+          minimumPayoutMinor: effectiveMinPayoutMinor,
+          methodSnapshot: {
+            methodType: creator.payoutMethod.methodType,
+            accountTitle,
+            accountNumber: resolvedAccount,
+            bankName,
+            ibanOrRoutingCode:
+              creator.payoutMethod.methodType === 'BANK_TRANSFER' ? resolvedAccount : ''
+          },
+          status: 'PENDING',
+          idempotencyKey: resolvedIdempotencyKey,
+          balanceLocked: true,
+          lockedAmountMinor: amountMinor
+        };
 
-        return created[0];
+        let createdDoc;
+        try {
+          const created = session
+            ? await Payout.create([payoutPayload], { session })
+            : [await Payout.create(payoutPayload)];
+          createdDoc = created[0];
+
+          await writeAudit(
+            session,
+            req.creatorId,
+            'REQUEST_PAYOUT',
+            'Payout',
+            createdDoc._id,
+            req,
+            {
+              tenantId: creatorTenantId,
+              actorRole: 'Creator',
+              actorModel: 'Creator',
+              creatorId: creator._id,
+              amount: amountMinor,
+              amountMinor,
+              idempotencyKey: resolvedIdempotencyKey,
+              methodType: creator.payoutMethod.methodType
+            }
+          );
+
+          await triggerPayoutAlert({
+            tenantId: creatorTenantId,
+            creatorId: creator._id,
+            title: 'Payout Request Submitted',
+            message: `Withdrawal request of ${amountMinor} minor units via ${creator.payoutMethod.methodType} submitted for approval.`,
+            severity: 'INFO',
+            dedupKey: `payout-req:${createdDoc._id.toString()}`,
+            metadata: {
+              payoutId: createdDoc._id,
+              amount: amountMinor,
+              amountMinor,
+              methodType: creator.payoutMethod.methodType
+            },
+            session
+          });
+        } catch (createErr) {
+          if (!session) {
+            const compensate = await Creator.updateOne(
+              {
+                _id: creator._id,
+                tenantId: creatorTenantId,
+                payoutLockedBalance: { $gte: amountMinor }
+              },
+              {
+                $inc: {
+                  payoutLockedBalance: -amountMinor,
+                  earningsBalance: amountMinor
+                }
+              },
+              { allowSensitiveUpdate: true }
+            );
+            if (compensate.modifiedCount !== 1) {
+              throw new ApiError(
+                500,
+                `Payout creation failed (${createErr?.message || 'DB error'}) and wallet balance compensation did not complete.`
+              );
+            }
+          }
+          throw createErr;
+        }
+
+        return { payout: createdDoc, idempotentReplay: false };
       });
 
-      res.status(201).json({ message: 'Payout request submitted.', payout });
+      if (outcome.idempotentReplay) {
+        return res.status(200).json({
+          message: 'Payout request already submitted.',
+          payout: serializePayoutResponse(outcome.payout),
+          idempotentReplay: true
+        });
+      }
+
+      res.status(201).json({
+        message: 'Payout request submitted.',
+        payout: serializePayoutResponse(outcome.payout)
+      });
     } catch (error) {
+      if (error?.code === 11000) {
+        try {
+          if (clientIdempotencyKey && creatorTenantId) {
+            const existing = await Payout.findOne({
+              tenantId: creatorTenantId,
+              idempotencyKey: clientIdempotencyKey
+            }).lean();
+            if (existing) {
+              if (
+                String(existing.creatorId) !== String(req.creatorId) ||
+                resolvePayoutAmountMinor(existing) !== requestedAmountMinor
+              ) {
+                return next(
+                  new ApiError(
+                    409,
+                    'Idempotency key already used for a different payout request.'
+                  )
+                );
+              }
+              return res.status(200).json({
+                message: 'Payout request already submitted.',
+                payout: serializePayoutResponse(existing),
+                idempotentReplay: true
+              });
+            }
+          }
+          return next(
+            new ApiError(409, 'You already have an active payout request in progress.')
+          );
+        } catch (lookupErr) {
+          return next(lookupErr);
+        }
+      }
       next(error);
     }
   }
@@ -6910,21 +7797,21 @@ app.get(
   authenticateCreator(['Creator']),
   async (req, res, next) => {
     try {
+      const creatorTenantId = resolveStrictPayoutTenantId(req.creator);
+      await assertPayoutTenantScope(req, creatorTenantId);
+
       const { page, limit, skip } = parsePagination(req.query);
 
-      const filter = { creatorId: req.creatorId };
+      const filter = { tenantId: creatorTenantId, creatorId: req.creatorId };
       if (req.query.status !== undefined && req.query.status !== '') {
-        if (
-          typeof req.query.status !== 'string' ||
-          !VALID_PAYOUT_STATUSES.includes(req.query.status)
-        ) {
+        if (typeof req.query.status !== 'string' || !normalizePayoutStatus(req.query.status)) {
           throw new ApiError(400, 'Invalid payout status filter.');
         }
-        filter.status = req.query.status;
+        filter.status = { $in: expandPayoutStatusQueryValues(req.query.status) };
       }
 
       const [creatorDoc, payouts, total] = await Promise.all([
-        Creator.findById(req.creatorId)
+        Creator.findOne({ _id: req.creatorId, tenantId: creatorTenantId })
           .select(
             'earningsBalance pendingBalance payoutLockedBalance refundHoldBalance payoutMethod'
           )
@@ -6936,10 +7823,13 @@ app.get(
           .lean(),
         Payout.countDocuments(filter)
       ]);
+      if (!creatorDoc) {
+        throw new ApiError(404, 'Creator not found in tenant scope.');
+      }
 
       res.json({
         wallet: creatorDoc,
-        payouts,
+        payouts: payouts.map(serializePayoutResponse),
         pagination: buildPaginationMeta(page, limit, total)
       });
     } catch (error) {
@@ -6954,20 +7844,50 @@ app.get(
   AdminRoleGuard(['Admin', 'SuperAdmin']),
   async (req, res, next) => {
     try {
+      const actorTenantId = resolveStrictPayoutTenantId(req.creator);
+      const isSuperAdmin = isSuperAdminRole(req.creatorRole);
+      const requestedTenantId = extractRequestedPayoutTenantInput(req);
+      const scopedTenantId = await assertPayoutTenantScope(req, actorTenantId, {
+        allowSuperAdminCrossTenant: true
+      });
+
       const { page, limit, skip } = parsePagination(req.query);
       const filter = {};
+      if (!isSuperAdmin) {
+        filter.tenantId = scopedTenantId;
+      } else if (requestedTenantId) {
+        filter.tenantId = scopedTenantId;
+      }
+
       if (req.query.status !== undefined && req.query.status !== '') {
-        if (
-          typeof req.query.status !== 'string' ||
-          !VALID_PAYOUT_STATUSES.includes(req.query.status)
-        ) {
+        if (typeof req.query.status !== 'string' || !normalizePayoutStatus(req.query.status)) {
           throw new ApiError(400, 'Invalid payout status filter.');
         }
-        filter.status = req.query.status;
+        filter.status = { $in: expandPayoutStatusQueryValues(req.query.status) };
       }
       if (req.query.creatorId) {
         if (!validObjectId(req.query.creatorId)) {
           throw new ApiError(400, 'Invalid creatorId filter.');
+        }
+        if (filter.tenantId) {
+          const targetCreator = await Creator.findById(req.query.creatorId)
+            .select('_id tenantId')
+            .lean();
+          if (
+            targetCreator &&
+            normalizeStrictTenantId(targetCreator.tenantId) !== filter.tenantId
+          ) {
+            await triggerUnauthorizedAccessAlert({
+              tenantId: actorTenantId,
+              actorId: req.creatorId || null,
+              actorRole: req.creatorRole || 'Unknown',
+              path: req.originalUrl,
+              method: req.method,
+              ipAddress: req.ip,
+              reason: `Cross-tenant creator payout filter blocked (targetCreator=${req.query.creatorId})`
+            }).catch(() => {});
+            throw new ApiError(403, 'Cross-tenant creator payout access denied.');
+          }
         }
         filter.creatorId = req.query.creatorId;
       }
@@ -6978,7 +7898,7 @@ app.get(
       ]);
 
       res.json({
-        payouts,
+        payouts: payouts.map(serializePayoutResponse),
         pagination: buildPaginationMeta(page, limit, total)
       });
     } catch (error) {
@@ -6996,9 +7916,17 @@ app.patch(
       if (!validObjectId(req.params.id)) {
         throw new ApiError(400, 'Invalid payout ID.');
       }
-      const { status, payoutReference, rejectionReason } = req.body || {};
+      const actorTenantId = resolveStrictPayoutTenantId(req.creator);
+      const isSuperAdmin = isSuperAdminRole(req.creatorRole);
+      const requestedTenantId = extractRequestedPayoutTenantInput(req);
+      const scopedTenantId = await assertPayoutTenantScope(req, actorTenantId, {
+        allowSuperAdminCrossTenant: true
+      });
 
-      if (!['Paid', 'Rejected'].includes(status)) {
+      const { status, payoutReference, rejectionReason } = req.body || {};
+      const normalizedDecision = normalizePayoutStatus(status);
+
+      if (!['PAID', 'REJECTED'].includes(normalizedDecision)) {
         throw new ApiError(
           400,
           'Payout decision status must be Paid or Rejected.'
@@ -7009,7 +7937,60 @@ app.patch(
       if (!payoutSnapshot) {
         throw new ApiError(404, 'Payout request not found.');
       }
-      if (!['Pending', 'Processing'].includes(payoutSnapshot.status)) {
+      const payoutTenantId = normalizeStrictTenantId(payoutSnapshot.tenantId);
+      if (!payoutTenantId) {
+        throw new ApiError(
+          409,
+          'Payout record is missing tenant ownership metadata.'
+        );
+      }
+      if (!isSuperAdmin && payoutTenantId !== actorTenantId) {
+        await triggerUnauthorizedAccessAlert({
+          tenantId: actorTenantId,
+          actorId: req.creatorId || null,
+          actorRole: req.creatorRole || 'Unknown',
+          path: req.originalUrl,
+          method: req.method,
+          ipAddress: req.ip,
+          reason: `Cross-tenant payout decision blocked (payout=${req.params.id})`
+        }).catch(() => {});
+        throw new ApiError(403, 'Cross-tenant payout access denied.');
+      }
+      if (requestedTenantId && requestedTenantId !== scopedTenantId) {
+        throw new ApiError(403, 'Cross-tenant payout access denied.');
+      }
+      if (requestedTenantId && requestedTenantId !== payoutTenantId) {
+        throw new ApiError(403, 'Cross-tenant payout access denied.');
+      }
+
+      const payoutAmountMinor = resolvePayoutAmountMinor(payoutSnapshot);
+      if (
+        !Number.isSafeInteger(payoutAmountMinor) ||
+        !Number.isSafeInteger(payoutSnapshot.amountMinor) ||
+        typeof payoutSnapshot.idempotencyKey !== 'string' ||
+        payoutSnapshot.idempotencyKey.trim().length < 8
+      ) {
+        throw new ApiError(
+          409,
+          'Payout record is missing required schema fields (amountMinor or idempotencyKey); database migration is required before processing.'
+        );
+      }
+
+      const payoutCreator = await Creator.findOne({
+        _id: payoutSnapshot.creatorId,
+        tenantId: payoutTenantId
+      })
+        .select('_id tenantId')
+        .lean();
+      if (!payoutCreator) {
+        throw new ApiError(
+          409,
+          'Payout creator ownership does not match payout tenant.'
+        );
+      }
+
+      const currentSnapshotStatus = normalizePayoutStatus(payoutSnapshot.status);
+      if (!['PENDING', 'PROCESSING', 'APPROVED'].includes(currentSnapshotStatus)) {
         throw new ApiError(
           409,
           `Payout is already ${payoutSnapshot.status}.`
@@ -7021,7 +8002,17 @@ app.patch(
           ? payoutReference.trim().slice(0, 120)
           : '';
 
-      if (status === 'Paid') {
+      if (normalizedDecision === 'PAID') {
+        if (
+          gatewayDisbursementRef &&
+          !/^[A-Za-z0-9._-]{4,120}$/.test(gatewayDisbursementRef)
+        ) {
+          throw new ApiError(
+            400,
+            'payoutReference must be 4-120 characters using letters, numbers, dots, underscores, or hyphens.'
+          );
+        }
+
         if (
           !gatewayDisbursementRef &&
           !PAYOUT_DISBURSEMENT_URL &&
@@ -7038,20 +8029,22 @@ app.patch(
           `PROC-${String(payoutSnapshot._id).slice(-8).toUpperCase()}`;
 
         await withTransaction(async (session) => {
-          const p = await Payout.findOneAndUpdate(
-            { _id: req.params.id, status: { $in: ['Pending', 'Processing'] } },
-            {
-              $set: {
-                status: 'Processing',
-                payoutReference: tentativeRef,
-                processedBy: req.creatorId
-              }
-            },
-            session ? { new: true, session } : { new: true }
-          );
-          if (!p) {
+          const p = await Payout.findOne({
+            _id: req.params.id,
+            tenantId: payoutTenantId
+          }).session(session);
+          if (
+            !p ||
+            !['PENDING', 'PROCESSING', 'APPROVED'].includes(
+              normalizePayoutStatus(p.status)
+            )
+          ) {
             throw new ApiError(409, 'Payout could not be locked for processing.');
           }
+          p.status = 'PROCESSING';
+          p.payoutReference = tentativeRef;
+          p.processedBy = req.creatorId;
+          await p.save(session ? { session } : undefined);
         });
 
         let disbursement;
@@ -7059,61 +8052,181 @@ app.patch(
           disbursement = await executePayoutDisbursement({
             payoutId: payoutSnapshot._id,
             creatorId: payoutSnapshot.creatorId,
-            amountMinor: payoutSnapshot.amount,
+            amountMinor: payoutAmountMinor,
             methodSnapshot: payoutSnapshot.methodSnapshot
           });
         } catch (disbErr) {
-          await Payout.updateOne(
-            { _id: req.params.id, status: 'Processing' },
-            {
-              $set: {
-                status: 'Pending',
-                rejectionReason: `Disbursement attempt failed: ${String(disbErr?.message || 'Gateway error').slice(0, 240)}`
+          const failureMsg = `Disbursement attempt failed: ${String(disbErr?.message || 'Gateway error').slice(0, 240)}`;
+          try {
+            await withTransaction(async (session) => {
+              const failedPayout = await Payout.findOne({
+                _id: req.params.id,
+                tenantId: payoutTenantId
+              }).session(session);
+              if (!failedPayout) {
+                throw new ApiError(
+                  404,
+                  'Payout request not found during disbursement failure rollback.'
+                );
               }
-            }
-          ).catch(() => {});
-          await triggerPayoutAlert({
-            creatorId: payoutSnapshot.creatorId,
-            title: 'Payout Disbursement Failed',
-            message: `Payout disbursement failed for ${payoutSnapshot.amount} minor units: ${disbErr?.message || 'Gateway error'}.`,
-            severity: 'HIGH',
-            dedupKey: `payout-disb-err:${payoutSnapshot._id.toString()}:${Date.now()}`,
-            metadata: { payoutId: payoutSnapshot._id, amount: payoutSnapshot.amount }
-          });
+              if (normalizePayoutStatus(failedPayout.status) !== 'PROCESSING') {
+                throw new ApiError(
+                  409,
+                  `Unexpected payout status during rollback: ${failedPayout.status}.`
+                );
+              }
+
+              const restore = await Creator.updateOne(
+                {
+                  _id: failedPayout.creatorId,
+                  tenantId: payoutTenantId,
+                  payoutLockedBalance: { $gte: payoutAmountMinor }
+                },
+                {
+                  $inc: {
+                    payoutLockedBalance: -payoutAmountMinor,
+                    earningsBalance: payoutAmountMinor
+                  }
+                },
+                { allowSensitiveUpdate: true, ...(session ? { session } : {}) }
+              );
+              if (restore.modifiedCount !== 1) {
+                throw new ApiError(
+                  409,
+                  'Failed to restore creator locked balance after disbursement error.'
+                );
+              }
+
+              try {
+                failedPayout.status = 'FAILED';
+                failedPayout.failureReason = failureMsg;
+                failedPayout.processedBy = req.creatorId;
+                failedPayout.processedAt = new Date();
+                await failedPayout.save(session ? { session } : undefined);
+              } catch (saveErr) {
+                if (!session) {
+                  const relock = await Creator.updateOne(
+                    {
+                      _id: failedPayout.creatorId,
+                      tenantId: payoutTenantId,
+                      earningsBalance: { $gte: payoutAmountMinor }
+                    },
+                    {
+                      $inc: {
+                        payoutLockedBalance: payoutAmountMinor,
+                        earningsBalance: -payoutAmountMinor
+                      }
+                    },
+                    { allowSensitiveUpdate: true }
+                  );
+                  if (relock.modifiedCount !== 1) {
+                    throw new ApiError(
+                      500,
+                      `Disbursement failure save aborted and compensating relock failed: ${saveErr?.message || 'Unknown error'}`
+                    );
+                  }
+                }
+                throw saveErr;
+              }
+
+              await writeAudit(
+                session,
+                req.creatorId,
+                'PAYOUT_FAILED',
+                'Payout',
+                failedPayout._id,
+                req,
+                {
+                  tenantId: payoutTenantId,
+                  actorRole: req.creatorRole,
+                  actorModel: 'Creator',
+                  creatorId: failedPayout.creatorId,
+                  amount: payoutAmountMinor,
+                  amountMinor: payoutAmountMinor,
+                  failureReason: failureMsg
+                }
+              );
+
+              await triggerPayoutAlert({
+                tenantId: payoutTenantId,
+                creatorId: failedPayout.creatorId,
+                title: 'Payout Disbursement Failed',
+                message: `Payout disbursement failed for ${payoutAmountMinor} minor units: ${disbErr?.message || 'Gateway error'}. Balance unlocked.`,
+                severity: 'HIGH',
+                dedupKey: `payout-disb-err:${failedPayout._id.toString()}:${Date.now()}`,
+                metadata: {
+                  payoutId: failedPayout._id,
+                  amount: payoutAmountMinor,
+                  amountMinor: payoutAmountMinor
+                },
+                session
+              });
+            });
+          } catch (rollbackErr) {
+            console.error(
+              '[PAYOUT_DISBURSEMENT_ROLLBACK_ERROR]',
+              rollbackErr?.message || rollbackErr
+            );
+            throw new ApiError(
+              500,
+              `Payout disbursement failed (${disbErr?.message || 'Gateway error'}) and failure rollback failed: ${rollbackErr?.message || 'Unknown error'}`
+            );
+          }
           throw disbErr;
         }
 
-        if (disbursement.disbursedImmediately && disbursement.referenceId) {
-          gatewayDisbursementRef = disbursement.referenceId;
+        if (
+          disbursement.disbursedImmediately &&
+          typeof disbursement.referenceId === 'string' &&
+          /^[A-Za-z0-9._-]{4,120}$/.test(disbursement.referenceId.trim())
+        ) {
+          gatewayDisbursementRef = disbursement.referenceId.trim();
         } else if (!gatewayDisbursementRef) {
           gatewayDisbursementRef = `MANUAL-SET-${String(payoutSnapshot._id).slice(-8).toUpperCase()}`;
         }
       }
 
       const updatedPayout = await withTransaction(async (session) => {
-        const payout = await Payout.findById(req.params.id).session(session);
+        const payout = await Payout.findOne({
+          _id: req.params.id,
+          tenantId: payoutTenantId
+        }).session(session);
         if (!payout) {
           throw new ApiError(404, 'Payout request not found.');
         }
-        if (!['Pending', 'Processing'].includes(payout.status)) {
+        const currentStatus = normalizePayoutStatus(payout.status);
+        if (!['PENDING', 'PROCESSING', 'APPROVED'].includes(currentStatus)) {
           throw new ApiError(409, `Payout is already ${payout.status}.`);
         }
 
-        if (status === 'Paid') {
+        const amountMinor = resolvePayoutAmountMinor(payout);
+        if (!Number.isSafeInteger(amountMinor) || amountMinor <= 0) {
+          throw new ApiError(409, 'Payout record has an invalid amountMinor.');
+        }
+
+        let balanceAdjustedNonTx = false;
+        let balanceCompInc = null;
+
+        if (normalizedDecision === 'PAID') {
           const releaseLock = await Creator.updateOne(
             {
               _id: payout.creatorId,
-              payoutLockedBalance: { $gte: payout.amount }
+              tenantId: payoutTenantId,
+              payoutLockedBalance: { $gte: amountMinor }
             },
-            { $inc: { payoutLockedBalance: -payout.amount } },
-            session ? { session } : undefined
+            { $inc: { payoutLockedBalance: -amountMinor } },
+            { allowSensitiveUpdate: true, ...(session ? { session } : {}) }
           );
           if (releaseLock.modifiedCount !== 1) {
             throw new ApiError(409, 'Creator locked balance mismatch.');
           }
+          balanceAdjustedNonTx = !session;
+          balanceCompInc = { payoutLockedBalance: amountMinor };
 
-          payout.status = 'Paid';
+          payout.status = 'PAID';
           payout.payoutReference = gatewayDisbursementRef;
+          payout.disbursementKey =
+            payout.disbursementKey || `disb-${payout._id.toString()}`;
           payout.processedBy = req.creatorId;
           payout.processedAt = new Date();
         } else {
@@ -7125,15 +8238,16 @@ app.patch(
           const refundLock = await Creator.updateOne(
             {
               _id: payout.creatorId,
-              payoutLockedBalance: { $gte: payout.amount }
+              tenantId: payoutTenantId,
+              payoutLockedBalance: { $gte: amountMinor }
             },
             {
               $inc: {
-                payoutLockedBalance: -payout.amount,
-                earningsBalance: payout.amount
+                payoutLockedBalance: -amountMinor,
+                earningsBalance: amountMinor
               }
             },
-            session ? { session } : undefined
+            { allowSensitiveUpdate: true, ...(session ? { session } : {}) }
           );
           if (refundLock.modifiedCount !== 1) {
             throw new ApiError(
@@ -7141,59 +8255,92 @@ app.patch(
               'Failed to unlock creator balance on rejection.'
             );
           }
+          balanceAdjustedNonTx = !session;
+          balanceCompInc = {
+            payoutLockedBalance: amountMinor,
+            earningsBalance: -amountMinor
+          };
 
-          payout.status = 'Rejected';
+          payout.status = 'REJECTED';
           payout.rejectionReason = reason;
           payout.processedBy = req.creatorId;
           payout.processedAt = new Date();
         }
 
-        await payout.save(session ? { session } : undefined);
-        await writeAudit(
-          session,
-          req.creatorId,
-          `PAYOUT_${status.toUpperCase()}`,
-          'Payout',
-          payout._id,
-          req,
-          {
-            actorRole: req.creatorRole,
-            actorModel: 'Creator',
-            creatorId: payout.creatorId,
-            amount: payout.amount,
-            payoutReference: payout.payoutReference || '',
-            rejectionReason: payout.rejectionReason || ''
-          }
-        );
+        try {
+          await payout.save(session ? { session } : undefined);
+          await writeAudit(
+            session,
+            req.creatorId,
+            `PAYOUT_${normalizedDecision}`,
+            'Payout',
+            payout._id,
+            req,
+            {
+              tenantId: payoutTenantId,
+              actorRole: req.creatorRole,
+              actorModel: 'Creator',
+              creatorId: payout.creatorId,
+              amount: amountMinor,
+              amountMinor,
+              payoutReference: payout.payoutReference || '',
+              rejectionReason: payout.rejectionReason || ''
+            }
+          );
 
-        await triggerPayoutAlert({
-          creatorId: payout.creatorId,
-          title:
-            status === 'Paid'
-              ? `Payout Approved & Disbursed (${payout.amount})`
-              : `Payout Rejected (${payout.amount})`,
-          message:
-            status === 'Paid'
-              ? `Your payout of ${payout.amount} minor units has been paid (Ref: ${payout.payoutReference}).`
-              : `Your payout of ${payout.amount} minor units was rejected: ${payout.rejectionReason}. Balance unlocked.`,
-          severity: status === 'Paid' ? 'INFO' : 'WARNING',
-          dedupKey: `payout-dec:${payout._id.toString()}:${status}`,
-          metadata: {
-            payoutId: payout._id,
-            amount: payout.amount,
-            status,
-            payoutReference: payout.payoutReference || '',
-            rejectionReason: payout.rejectionReason || ''
-          },
-          session
-        });
+          await triggerPayoutAlert({
+            tenantId: payoutTenantId,
+            creatorId: payout.creatorId,
+            title:
+              normalizedDecision === 'PAID'
+                ? `Payout Approved & Disbursed (${amountMinor})`
+                : `Payout Rejected (${amountMinor})`,
+            message:
+              normalizedDecision === 'PAID'
+                ? `Your payout of ${amountMinor} minor units has been paid (Ref: ${payout.payoutReference}).`
+                : `Your payout of ${amountMinor} minor units was rejected: ${payout.rejectionReason}. Balance unlocked.`,
+            severity: normalizedDecision === 'PAID' ? 'INFO' : 'WARNING',
+            dedupKey: `payout-dec:${payout._id.toString()}:${normalizedDecision}`,
+            metadata: {
+              payoutId: payout._id,
+              amount: amountMinor,
+              amountMinor,
+              status: normalizedDecision,
+              payoutReference: payout.payoutReference || '',
+              rejectionReason: payout.rejectionReason || ''
+            },
+            session
+          });
+        } catch (persistErr) {
+          if (balanceAdjustedNonTx && balanceCompInc) {
+            const compFilter = {
+              _id: payout.creatorId,
+              tenantId: payoutTenantId
+            };
+            if (normalizedDecision === 'REJECTED') {
+              compFilter.earningsBalance = { $gte: amountMinor };
+            }
+            const compResult = await Creator.updateOne(
+              compFilter,
+              { $inc: balanceCompInc },
+              { allowSensitiveUpdate: true }
+            );
+            if (compResult.modifiedCount !== 1) {
+              throw new ApiError(
+                500,
+                `Payout settlement aborted (${persistErr?.message || 'DB error'}) and wallet balance compensation did not complete.`
+              );
+            }
+          }
+          throw persistErr;
+        }
 
         return payout;
       });
 
       res.json({
-        message: `Payout ${status.toLowerCase()} successfully.`,
-        payout: updatedPayout
+        message: `Payout ${normalizedDecision.toLowerCase()} successfully.`,
+        payout: serializePayoutResponse(updatedPayout)
       });
     } catch (error) {
       next(error);
@@ -7472,6 +8619,21 @@ app.post('/api/products', authenticateCreator(), async (req, res, next) => {
 
       await assertProductQuotaAvailable(session, targetCreator);
       const creatorTenantId = normalizeTenantId(targetCreator.tenantId);
+      if (
+        !isSuperAdminRole(req.creatorRole) &&
+        creatorTenantId !== normalizeTenantId(req.creator.tenantId)
+      ) {
+        await triggerUnauthorizedAccessAlert({
+          tenantId: normalizeTenantId(req.creator.tenantId),
+          actorId: req.creatorId,
+          actorRole: req.creatorRole,
+          path: req.originalUrl,
+          method: req.method,
+          ipAddress: req.ip,
+          reason: `Cross-tenant product create denied for creator ${targetCreator._id}`
+        }).catch(() => {});
+        throw new ApiError(403, 'Cross-tenant product management is forbidden.');
+      }
 
       const created = session
         ? await Product.create(
@@ -7526,6 +8688,9 @@ app.get('/api/products', async (req, res, next) => {
   try {
     const { page, limit, skip } = parsePagination(req.query);
     const filter = { isActive: true, isDeleted: false };
+    if (typeof req.query.tenantId === 'string' && req.query.tenantId.trim()) {
+      filter.tenantId = normalizeTenantId(req.query.tenantId);
+    }
     if (req.query.creatorId) {
       if (!validObjectId(req.query.creatorId)) {
         throw new ApiError(400, 'Invalid creator ID.');
@@ -7537,33 +8702,42 @@ app.get('/api/products', async (req, res, next) => {
     }
 
     if (filter.creatorId) {
-      const creator = await Creator.findOne({
+      const creatorQuery = {
         _id: filter.creatorId,
         isDeleted: false,
         isVerified: true,
         accountStatus: 'Active'
-      }).lean();
+      };
+      if (filter.tenantId) {
+        creatorQuery.tenantId = filter.tenantId;
+      }
+      const creator = await Creator.findOne(creatorQuery).lean();
 
-      if (creator) {
-        const visibleResult = await fetchVisibleProductsForCreator(
-          creator,
-          filter,
-          { page, limit, skip }
-        );
+      if (!creator) {
         return res.json({
-          products: visibleResult.products,
-          visibility: {
-            policy: EXPIRED_PLAN_STOREFRONT_MODE,
-            quotaCapApplied: visibleResult.quotaCapApplied,
-            visibleQuotaLimit: visibleResult.visibleQuotaLimit
-          },
-          pagination: buildPaginationMeta(
-            page,
-            limit,
-            visibleResult.totalProducts
-          )
+          products: [],
+          pagination: buildPaginationMeta(page, limit, 0)
         });
       }
+
+      const visibleResult = await fetchVisibleProductsForCreator(
+        creator,
+        { ...filter, tenantId: normalizeTenantId(creator.tenantId) },
+        { page, limit, skip }
+      );
+      return res.json({
+        products: visibleResult.products,
+        visibility: {
+          policy: EXPIRED_PLAN_STOREFRONT_MODE,
+          quotaCapApplied: visibleResult.quotaCapApplied,
+          visibleQuotaLimit: visibleResult.visibleQuotaLimit
+        },
+        pagination: buildPaginationMeta(
+          page,
+          limit,
+          visibleResult.totalProducts
+        )
+      });
     }
 
     const [products, total] = await Promise.all([
@@ -7640,6 +8814,7 @@ app.post(
         typeof comment === 'string' ? comment.trim().slice(0, 1000) : '';
 
       const reviewOutcome = await withTransaction(async (session) => {
+        const customerTenantId = normalizeTenantId(req.customer.tenantId);
         const product = await Product.findOne({
           _id: req.params.id,
           isDeleted: false
@@ -7647,8 +8822,12 @@ app.post(
         if (!product) {
           throw new ApiError(404, 'Product not found.');
         }
+        if (normalizeTenantId(product.tenantId) !== customerTenantId) {
+          throw new ApiError(403, 'Cross-tenant product review is forbidden.');
+        }
 
         const deliveredPurchase = await Order.exists({
+          tenantId: customerTenantId,
           customerId: req.customerId,
           orderStatus: 'Delivered',
           'cartItems.productId': product._id
@@ -7745,6 +8924,9 @@ app.patch('/api/products/:id', authenticateCreator(), async (req, res, next) => 
 
     const updated = await withTransaction(async (session) => {
       const filter = { _id: req.params.id, isDeleted: false };
+      if (!isSuperAdminRole(req.creatorRole)) {
+        filter.tenantId = normalizeTenantId(req.creator.tenantId);
+      }
       if (!isAdminRole(req.creatorRole)) {
         filter.creatorId = req.creatorId;
       }
@@ -7812,6 +8994,9 @@ app.delete('/api/products/:id', authenticateCreator(), async (req, res, next) =>
 
     const deletedProduct = await withTransaction(async (session) => {
       const filter = { _id: req.params.id, isDeleted: false };
+      if (!isSuperAdminRole(req.creatorRole)) {
+        filter.tenantId = normalizeTenantId(req.creator.tenantId);
+      }
       if (!isAdminRole(req.creatorRole)) {
         filter.creatorId = req.creatorId;
       }
@@ -7875,12 +9060,34 @@ app.post(
 
       const creatorGroups = validateAndGroupCheckoutItems(items, creatorId);
       const cleanCode = code.trim().toUpperCase().slice(0, 40);
+      const customerTenantId = normalizeTenantId(req.customer.tenantId);
+
+      const sellerIds = creatorGroups.map((g) => g.creatorId);
+      const activeCreators = await Creator.find({
+        _id: { $in: sellerIds },
+        isDeleted: false,
+        isVerified: true,
+        accountStatus: 'Active'
+      })
+        .select('_id tenantId')
+        .lean();
+      if (activeCreators.length !== sellerIds.length) {
+        throw new ApiError(404, 'One of the stores is unavailable.');
+      }
+      if (
+        activeCreators.some(
+          (c) => normalizeTenantId(c.tenantId) !== customerTenantId
+        )
+      ) {
+        throw new ApiError(403, 'Cross-tenant store access denied.');
+      }
 
       let calculatedSubtotalMinor = 0;
       for (const group of creatorGroups) {
         for (const item of group.items) {
           const product = await Product.findOne({
             _id: item.productId,
+            tenantId: customerTenantId,
             creatorId: group.creatorId,
             isActive: true,
             isDeleted: false
@@ -7905,7 +9112,11 @@ app.post(
         }
       }
 
-      const resolvedCoupon = await resolveCouponRecord(cleanCode);
+      const resolvedCoupon = await resolveCouponRecord(
+        cleanCode,
+        null,
+        customerTenantId
+      );
       if (!resolvedCoupon) {
         throw new ApiError(404, 'Coupon not found.');
       }
@@ -7990,9 +9201,12 @@ app.post(
         phone: address.phone
       };
 
+      const customerTenantId = normalizeTenantId(req.customer.tenantId);
+
       batch = await withTransaction(async (session) => {
         return createMultiVendorChildOrders(session, {
           customerId: req.customerId,
+          customerTenantId,
           customerName: getCustomerDisplayName(req.customer),
           address: normalizedAddress,
           creatorGroups,
@@ -8021,7 +9235,11 @@ app.post(
         activeGatewayRef = txnRefNo;
 
         await Order.updateMany(
-          { checkoutGroupId: batch.checkoutGroupId },
+          {
+            checkoutGroupId: batch.checkoutGroupId,
+            customerId: req.customerId,
+            tenantId: customerTenantId
+          },
           { $set: { paymentReference: txnRefNo } }
         );
         gatewayAttemptStarted = true;
@@ -8104,7 +9322,11 @@ app.post(
         activeGatewayRef = orderRefNum;
 
         await Order.updateMany(
-          { checkoutGroupId: batch.checkoutGroupId },
+          {
+            checkoutGroupId: batch.checkoutGroupId,
+            customerId: req.customerId,
+            tenantId: customerTenantId
+          },
           { $set: { paymentReference: orderRefNum } }
         );
         gatewayAttemptStarted = true;
@@ -8196,11 +9418,19 @@ app.post(
 
         const updatedOrders = await withTransaction(async (session) => {
           await Order.updateMany(
-            { checkoutGroupId: batch.checkoutGroupId },
+            {
+              checkoutGroupId: batch.checkoutGroupId,
+              customerId: req.customerId,
+              tenantId: customerTenantId
+            },
             { $set: { paymentReference: intent.id } },
             session ? { session } : undefined
           );
-          return Order.find({ checkoutGroupId: batch.checkoutGroupId }).session(session);
+          return Order.find({
+            checkoutGroupId: batch.checkoutGroupId,
+            customerId: req.customerId,
+            tenantId: customerTenantId
+          }).session(session);
         });
 
         return res.status(201).json({
@@ -8251,52 +9481,35 @@ app.post(
 
 app.get('/api/notifications', async (req, res, next) => {
   try {
-    const header = req.headers.authorization;
-    if (!header || !header.startsWith('Bearer ')) {
-      throw new ApiError(401, 'Authentication token required.');
-    }
-
-    let decoded;
-    try {
-      decoded = jwt.verify(header.substring(7).trim(), JWT_SECRET);
-    } catch {
-      throw new ApiError(401, 'Invalid or expired token.');
-    }
-
+    const actor = await resolveAuthenticatedActorFromBearer(req);
     const { page, limit, skip } = parsePagination(req.query, 20, 100);
-    const filter = {};
+    const filter = { tenantId: actor.tenantId };
 
-    if (decoded.creatorId) {
-      const creator = await Creator.findById(decoded.creatorId);
-      if (!creator || creator.isDeleted || creator.accountStatus !== 'Active') {
-        throw new ApiError(401, 'Creator account unavailable.');
+    if (actor.type === 'Creator' && isSuperAdminRole(actor.role)) {
+      if (req.query.allTenant === 'true') {
+        delete filter.tenantId;
       }
-      filter.tenantId = normalizeTenantId(creator.tenantId);
-
-      if (isSuperAdminRole(creator.role)) {
-        if (req.query.allTenant === 'true') {
-          delete filter.tenantId;
+      if (req.query.recipientRole) {
+        const canonicalFilterRole = normalizeRole(
+          String(req.query.recipientRole).trim()
+        );
+        if (!canonicalFilterRole) {
+          throw new ApiError(400, 'Invalid recipientRole filter.');
         }
-        if (req.query.recipientRole) {
-          filter.recipientRole = String(req.query.recipientRole).trim();
+        filter.recipientRole = {
+          $in: expandRoleQueryValues([canonicalFilterRole])
+        };
+      }
+    } else if (actor.type === 'Creator' && isAdminRole(actor.role)) {
+      filter.$or = [
+        { recipientId: actor.actorId },
+        {
+          recipientId: null,
+          recipientRole: { $in: expandRoleQueryValues(['ADMIN']) }
         }
-      } else if (isAdminRole(creator.role)) {
-        filter.$or = [
-          { recipientId: creator._id },
-          { recipientRole: 'Admin' }
-        ];
-      } else {
-        filter.recipientId = creator._id;
-      }
-    } else if (decoded.customerId) {
-      const customer = await Customer.findById(decoded.customerId);
-      if (!customer || customer.isDeleted || customer.accountStatus !== 'Active') {
-        throw new ApiError(401, 'Customer account unavailable.');
-      }
-      filter.tenantId = normalizeTenantId(customer.tenantId);
-      filter.recipientId = customer._id;
+      ];
     } else {
-      throw new ApiError(401, 'Invalid token payload.');
+      filter.recipientId = actor.actorId;
     }
 
     if (req.query.unreadOnly === 'true') {
@@ -8328,8 +9541,29 @@ app.get('/api/notifications', async (req, res, next) => {
       if (filter.tenantId && n.tenantId !== filter.tenantId) return false;
       if (filter.recipientId && String(n.recipientId) !== String(filter.recipientId))
         return false;
-      if (filter.recipientRole && n.recipientRole !== filter.recipientRole)
+      if (
+        filter.recipientRole &&
+        normalizeRole(n.recipientRole) !==
+          normalizeRole(
+            typeof filter.recipientRole === 'string'
+              ? filter.recipientRole
+              : req.query.recipientRole
+          )
+      ) {
         return false;
+      }
+      if (filter.$or) {
+        const matchesOr = filter.$or.some(
+          (clause) =>
+            (clause.recipientId &&
+              String(n.recipientId) === String(clause.recipientId)) ||
+            (clause.recipientId === null &&
+              n.recipientId == null &&
+              clause.recipientRole &&
+              normalizeRole(n.recipientRole) === 'ADMIN')
+        );
+        if (!matchesOr) return false;
+      }
       if (filter.isRead === false && n.isRead) return false;
       if (filter.category && n.category !== filter.category) return false;
       return true;
@@ -8348,36 +9582,16 @@ app.get('/api/notifications', async (req, res, next) => {
 
 app.get('/api/notifications/unread-count', async (req, res, next) => {
   try {
-    const header = req.headers.authorization;
-    if (!header || !header.startsWith('Bearer ')) {
-      throw new ApiError(401, 'Authentication token required.');
-    }
-    let decoded;
-    try {
-      decoded = jwt.verify(header.substring(7).trim(), JWT_SECRET);
-    } catch {
-      throw new ApiError(401, 'Invalid or expired token.');
-    }
-
+    const actor = await resolveAuthenticatedActorFromBearer(req);
     const filter = { isRead: false };
-    if (decoded.creatorId) {
-      const creator = await Creator.findById(decoded.creatorId);
-      if (!creator || creator.isDeleted || creator.accountStatus !== 'Active') {
-        throw new ApiError(401, 'Creator account unavailable.');
+
+    if (actor.type === 'Creator' && isSuperAdminRole(actor.role)) {
+      if (req.query.allTenant !== 'true') {
+        filter.tenantId = actor.tenantId;
       }
-      filter.tenantId = normalizeTenantId(creator.tenantId);
-      if (!isSuperAdminRole(creator.role)) {
-        filter.recipientId = creator._id;
-      }
-    } else if (decoded.customerId) {
-      const customer = await Customer.findById(decoded.customerId);
-      if (!customer || customer.isDeleted || customer.accountStatus !== 'Active') {
-        throw new ApiError(401, 'Customer account unavailable.');
-      }
-      filter.tenantId = normalizeTenantId(customer.tenantId);
-      filter.recipientId = customer._id;
     } else {
-      throw new ApiError(401, 'Invalid token payload.');
+      filter.tenantId = actor.tenantId;
+      filter.recipientId = actor.actorId;
     }
 
     const unreadCount = Notification
@@ -8400,28 +9614,20 @@ app.patch('/api/notifications/:id/read', async (req, res, next) => {
     if (!validObjectId(req.params.id)) {
       throw new ApiError(400, 'Invalid notification ID.');
     }
-    const header = req.headers.authorization;
-    if (!header || !header.startsWith('Bearer ')) {
-      throw new ApiError(401, 'Authentication token required.');
-    }
-    let decoded;
-    try {
-      decoded = jwt.verify(header.substring(7).trim(), JWT_SECRET);
-    } catch {
-      throw new ApiError(401, 'Invalid or expired token.');
-    }
-
-    const actorId = decoded.creatorId || decoded.customerId;
-    if (!actorId) {
-      throw new ApiError(401, 'Invalid token payload.');
-    }
+    const actor = await resolveAuthenticatedActorFromBearer(req);
+    const isSuperAdmin =
+      actor.type === 'Creator' && isSuperAdminRole(actor.role);
 
     const now = new Date();
     if (Notification) {
-      const notif = await Notification.findOne({
+      const findFilter = {
         _id: req.params.id,
-        recipientId: actorId
-      });
+        recipientId: actor.actorId
+      };
+      if (!isSuperAdmin) {
+        findFilter.tenantId = actor.tenantId;
+      }
+      const notif = await Notification.findOne(findFilter);
       if (!notif) {
         throw new ApiError(404, 'Notification not found.');
       }
@@ -8432,7 +9638,10 @@ app.patch('/api/notifications/:id/read', async (req, res, next) => {
     }
 
     const idx = fallbackNotificationsMemory.findIndex(
-      (n) => String(n._id) === String(req.params.id) && String(n.recipientId) === String(actorId)
+      (n) =>
+        String(n._id) === String(req.params.id) &&
+        String(n.recipientId) === String(actor.actorId) &&
+        (isSuperAdmin || n.tenantId === actor.tenantId)
     );
     if (idx === -1) {
       throw new ApiError(404, 'Notification not found.');
@@ -8450,28 +9659,19 @@ app.patch('/api/notifications/:id/read', async (req, res, next) => {
 
 app.patch('/api/notifications/read-all', async (req, res, next) => {
   try {
-    const header = req.headers.authorization;
-    if (!header || !header.startsWith('Bearer ')) {
-      throw new ApiError(401, 'Authentication token required.');
-    }
-    let decoded;
-    try {
-      decoded = jwt.verify(header.substring(7).trim(), JWT_SECRET);
-    } catch {
-      throw new ApiError(401, 'Invalid or expired token.');
-    }
-
-    const actorId = decoded.creatorId || decoded.customerId;
-    if (!actorId) {
-      throw new ApiError(401, 'Invalid token payload.');
-    }
+    const actor = await resolveAuthenticatedActorFromBearer(req);
+    const isSuperAdmin =
+      actor.type === 'Creator' && isSuperAdminRole(actor.role);
 
     const now = new Date();
     if (Notification) {
-      const result = await Notification.updateMany(
-        { recipientId: actorId, isRead: false },
-        { $set: { isRead: true, readAt: now } }
-      );
+      const updateFilter = { recipientId: actor.actorId, isRead: false };
+      if (!isSuperAdmin) {
+        updateFilter.tenantId = actor.tenantId;
+      }
+      const result = await Notification.updateMany(updateFilter, {
+        $set: { isRead: true, readAt: now }
+      });
       return res.json({
         message: 'All notifications marked as read.',
         modifiedCount: result.modifiedCount ?? 0
@@ -8480,7 +9680,11 @@ app.patch('/api/notifications/read-all', async (req, res, next) => {
 
     let modifiedCount = 0;
     for (const n of fallbackNotificationsMemory) {
-      if (String(n.recipientId) === String(actorId) && !n.isRead) {
+      if (
+        String(n.recipientId) === String(actor.actorId) &&
+        !n.isRead &&
+        (isSuperAdmin || n.tenantId === actor.tenantId)
+      ) {
         n.isRead = true;
         n.readAt = now;
         modifiedCount += 1;
@@ -8497,27 +9701,19 @@ app.delete('/api/notifications/:id', async (req, res, next) => {
     if (!validObjectId(req.params.id)) {
       throw new ApiError(400, 'Invalid notification ID.');
     }
-    const header = req.headers.authorization;
-    if (!header || !header.startsWith('Bearer ')) {
-      throw new ApiError(401, 'Authentication token required.');
-    }
-    let decoded;
-    try {
-      decoded = jwt.verify(header.substring(7).trim(), JWT_SECRET);
-    } catch {
-      throw new ApiError(401, 'Invalid or expired token.');
-    }
-
-    const actorId = decoded.creatorId || decoded.customerId;
-    if (!actorId) {
-      throw new ApiError(401, 'Invalid token payload.');
-    }
+    const actor = await resolveAuthenticatedActorFromBearer(req);
+    const isSuperAdmin =
+      actor.type === 'Creator' && isSuperAdminRole(actor.role);
 
     if (Notification) {
-      const deleted = await Notification.findOneAndDelete({
+      const deleteFilter = {
         _id: req.params.id,
-        recipientId: actorId
-      });
+        recipientId: actor.actorId
+      };
+      if (!isSuperAdmin) {
+        deleteFilter.tenantId = actor.tenantId;
+      }
+      const deleted = await Notification.findOneAndDelete(deleteFilter);
       if (!deleted) {
         throw new ApiError(404, 'Notification not found.');
       }
@@ -8528,7 +9724,10 @@ app.delete('/api/notifications/:id', async (req, res, next) => {
     }
 
     const idx = fallbackNotificationsMemory.findIndex(
-      (n) => String(n._id) === String(req.params.id) && String(n.recipientId) === String(actorId)
+      (n) =>
+        String(n._id) === String(req.params.id) &&
+        String(n.recipientId) === String(actor.actorId) &&
+        (isSuperAdmin || n.tenantId === actor.tenantId)
     );
     if (idx === -1) {
       throw new ApiError(404, 'Notification not found.');
@@ -8544,37 +9743,20 @@ app.delete('/api/notifications/:id', async (req, res, next) => {
 
 app.get('/api/orders', async (req, res, next) => {
   try {
-    const header = req.headers.authorization;
-    if (!header || !header.startsWith('Bearer ')) {
-      throw new ApiError(401, 'Authentication token required.');
-    }
-
-    let decoded;
-    try {
-      decoded = jwt.verify(header.substring(7).trim(), JWT_SECRET);
-    } catch {
-      throw new ApiError(401, 'Invalid or expired token.');
-    }
-
+    const actor = await resolveAuthenticatedActorFromBearer(req);
     const { page, limit, skip } = parsePagination(req.query);
     const filter = {};
 
-    if (decoded.creatorId) {
-      const creator = await Creator.findById(decoded.creatorId);
-      if (!creator || creator.isDeleted || creator.accountStatus !== 'Active') {
-        throw new ApiError(401, 'Creator account unavailable.');
+    if (actor.type === 'Creator') {
+      if (!isSuperAdminRole(actor.role)) {
+        filter.tenantId = actor.tenantId;
       }
-      if (!isAdminRole(creator.role)) {
-        filter.creatorId = creator._id;
+      if (!isAdminRole(actor.role)) {
+        filter.creatorId = actor.actorId;
       }
-    } else if (decoded.customerId) {
-      const customer = await Customer.findById(decoded.customerId);
-      if (!customer || customer.isDeleted || customer.accountStatus !== 'Active') {
-        throw new ApiError(401, 'Customer account unavailable.');
-      }
-      filter.customerId = customer._id;
     } else {
-      throw new ApiError(401, 'Invalid token payload.');
+      filter.tenantId = actor.tenantId;
+      filter.customerId = actor.actorId;
     }
 
     if (
@@ -8617,31 +9799,28 @@ app.get('/api/orders/:id/track', async (req, res, next) => {
     if (!validObjectId(req.params.id)) {
       throw new ApiError(400, 'Invalid order ID.');
     }
-    const header = req.headers.authorization;
-    if (!header || !header.startsWith('Bearer ')) {
-      throw new ApiError(401, 'Authentication token required.');
-    }
-    let decoded;
-    try {
-      decoded = jwt.verify(header.substring(7).trim(), JWT_SECRET);
-    } catch {
-      throw new ApiError(401, 'Invalid or expired token.');
-    }
+    const actor = await resolveAuthenticatedActorFromBearer(req);
 
     const order = await Order.findById(req.params.id).lean();
     if (!order) {
       throw new ApiError(404, 'Order not found.');
     }
 
+    const orderTenantId = normalizeTenantId(order.tenantId);
     let authorized = false;
-    if (decoded.customerId && String(order.customerId) === String(decoded.customerId)) {
-      authorized = true;
-    } else if (decoded.creatorId) {
-      const creator = await Creator.findById(decoded.creatorId);
-      if (creator && !creator.isDeleted && creator.accountStatus === 'Active') {
-        if (isAdminRole(creator.role) || String(order.creatorId) === String(creator._id)) {
-          authorized = true;
-        }
+    if (actor.type === 'Customer') {
+      authorized =
+        orderTenantId === actor.tenantId &&
+        String(order.customerId) === String(actor.actorId);
+    } else if (actor.type === 'Creator') {
+      if (isSuperAdminRole(actor.role)) {
+        authorized = true;
+      } else if (isAdminRole(actor.role)) {
+        authorized = orderTenantId === actor.tenantId;
+      } else {
+        authorized =
+          orderTenantId === actor.tenantId &&
+          String(order.creatorId) === String(actor.actorId);
       }
     }
 
@@ -8684,6 +9863,9 @@ app.patch('/api/orders/:id/status', authenticateCreator(), async (req, res, next
 
     const updated = await withTransaction(async (session) => {
       const filter = { _id: req.params.id };
+      if (!isSuperAdminRole(req.creatorRole)) {
+        filter.tenantId = normalizeTenantId(req.creator.tenantId);
+      }
       if (!isAdminRole(req.creatorRole)) {
         filter.creatorId = req.creatorId;
       }
@@ -8710,7 +9892,7 @@ app.patch('/api/orders/:id/status', authenticateCreator(), async (req, res, next
         status,
         { codCollected, trackingNumber, cancellationReason },
         req.creatorId,
-        req.creatorRole,
+        toAuditActorRole(req.creatorRole) || 'Creator',
         req
       );
     });
@@ -8729,6 +9911,9 @@ app.post(
   authenticateCreator(['SuperAdmin']),
   SuperAdminOnlyGuard,
   async (req, res, next) => {
+    let acquiredLockToken = '';
+    let lockedOrderId = null;
+
     try {
       if (!validObjectId(req.params.id)) {
         throw new ApiError(400, 'Invalid order ID.');
@@ -8749,32 +9934,62 @@ app.post(
           ? Number(refundAmount)
           : null;
 
-      const orderSnapshot = await Order.findById(req.params.id).lean();
-      if (!orderSnapshot) {
-        throw new ApiError(404, 'Order not found.');
+      const candidateToken = crypto.randomBytes(16).toString('hex');
+      const staleBefore = new Date(Date.now() - 5 * 60 * 1000);
+      const lockedSnapshot = await Order.findOneAndUpdate(
+        {
+          _id: req.params.id,
+          $or: [
+            { refundInProgress: { $ne: true } },
+            { refundLockedAt: { $lt: staleBefore } }
+          ]
+        },
+        {
+          $set: {
+            refundInProgress: true,
+            refundLockToken: candidateToken,
+            refundLockedAt: new Date()
+          }
+        },
+        { new: true }
+      ).lean();
+
+      if (!lockedSnapshot) {
+        const exists = await Order.exists({ _id: req.params.id });
+        if (!exists) {
+          throw new ApiError(404, 'Order not found.');
+        }
+        throw new ApiError(
+          409,
+          'Another refund request is already in progress for this order.'
+        );
       }
-      if (!['Paid', 'PartiallyRefunded'].includes(orderSnapshot.paymentStatus)) {
+
+      acquiredLockToken = candidateToken;
+      lockedOrderId = lockedSnapshot._id;
+
+      if (!['Paid', 'PartiallyRefunded'].includes(lockedSnapshot.paymentStatus)) {
         throw new ApiError(
           400,
           'Only Paid or PartiallyRefunded orders can be refunded.'
         );
       }
       if (
-        !VALID_REFUNDABLE_PAYMENT_METHODS.includes(orderSnapshot.paymentMethod)
+        !VALID_REFUNDABLE_PAYMENT_METHODS.includes(lockedSnapshot.paymentMethod)
       ) {
         throw new ApiError(
           400,
-          `Payment method ${orderSnapshot.paymentMethod} is not eligible for gateway refund.`
+          `Payment method ${lockedSnapshot.paymentMethod} is not eligible for gateway refund.`
         );
       }
-      if (!orderSnapshot.paymentReference) {
+      if (!lockedSnapshot.paymentReference) {
         throw new ApiError(
           400,
           'Order is missing paymentReference for gateway refund.'
         );
       }
 
-      const refundDelta = computeRefundDeltaMinor(orderSnapshot, {
+      const refundDelta = computeRefundDeltaMinor(lockedSnapshot, {
         retainDelivery: Boolean(retainDelivery),
         requestedRefundAmountMinor: requestedRefundMinor
       });
@@ -8784,40 +9999,47 @@ app.post(
       }
 
       let gatewayRefundRef = '';
-      const idempKey = `refund-${orderSnapshot._id.toString()}-${orderSnapshot.refundAmount || 0}-${refundDelta.refundDeltaMinor}`;
+      const idempKey = `refund-${lockedSnapshot._id.toString()}-${lockedSnapshot.refundAmount || 0}-${refundDelta.refundDeltaMinor}`;
+      const deterministicRefSuffix = crypto
+        .createHash('sha256')
+        .update(idempKey)
+        .digest('hex')
+        .slice(0, 12)
+        .toUpperCase();
 
-      if (orderSnapshot.paymentMethod === 'CARD') {
+      if (lockedSnapshot.paymentMethod === 'CARD') {
         const stripeRefund = await createStripeRefund({
-          paymentIntentId: orderSnapshot.paymentReference,
+          paymentIntentId: lockedSnapshot.paymentReference,
           amountMinor: refundDelta.refundDeltaMinor,
           reason: cleanReason,
           metadata: {
-            orderId: orderSnapshot._id.toString(),
-            orderNumber: orderSnapshot.orderNumber
+            orderId: lockedSnapshot._id.toString(),
+            orderNumber: lockedSnapshot.orderNumber,
+            tenantId: normalizeTenantId(lockedSnapshot.tenantId)
           },
           idempotencyKey: idempKey
         });
         gatewayRefundRef = stripeRefund.id;
-      } else if (orderSnapshot.paymentMethod === 'JAZZCASH') {
+      } else if (lockedSnapshot.paymentMethod === 'JAZZCASH') {
         const jcRefund = await refundJazzCashTransaction({
-          originalTxnRefNo: orderSnapshot.paymentReference,
+          originalTxnRefNo: lockedSnapshot.paymentReference,
           refundAmountMinor: refundDelta.refundDeltaMinor,
-          refundTxnRefNo: `RJC${crypto.randomBytes(6).toString('hex').toUpperCase()}`,
+          refundTxnRefNo: `RJC${deterministicRefSuffix}`,
           reason: cleanReason
         });
         gatewayRefundRef = jcRefund.refundReference;
-      } else if (orderSnapshot.paymentMethod === 'EASYPAISA') {
+      } else if (lockedSnapshot.paymentMethod === 'EASYPAISA') {
         const epRefund = await refundEasyPaisaTransaction({
-          originalOrderRefNum: orderSnapshot.paymentReference,
+          originalOrderRefNum: lockedSnapshot.paymentReference,
           refundAmountMinor: refundDelta.refundDeltaMinor,
-          refundRefNum: `REP${crypto.randomBytes(6).toString('hex').toUpperCase()}`,
+          refundRefNum: `REP${deterministicRefSuffix}`,
           reason: cleanReason
         });
         gatewayRefundRef = epRefund.refundReference;
       }
 
       const refundedOrder = await withTransaction(async (session) => {
-        const freshOrder = await Order.findById(orderSnapshot._id).session(session);
+        const freshOrder = await Order.findById(lockedSnapshot._id).session(session);
         if (!freshOrder) {
           throw new ApiError(404, 'Order not found during refund settlement.');
         }
@@ -8826,7 +10048,7 @@ app.post(
           gatewayRefundRef,
           reason: cleanReason,
           actorId: req.creatorId,
-          actorRole: req.creatorRole,
+          actorRole: toAuditActorRole(req.creatorRole) || 'SuperAdmin',
           req,
           allowBalanceDeficitHold: true
         });
@@ -8843,6 +10065,19 @@ app.post(
       });
     } catch (error) {
       next(error);
+    } finally {
+      if (lockedOrderId && acquiredLockToken) {
+        await Order.updateOne(
+          { _id: lockedOrderId, refundLockToken: acquiredLockToken },
+          {
+            $set: {
+              refundInProgress: false,
+              refundLockToken: '',
+              refundLockedAt: null
+            }
+          }
+        ).catch(() => {});
+      }
     }
   }
 );
@@ -8860,7 +10095,8 @@ app.post(
       const cancelled = await withTransaction(async (session) => {
         const order = await Order.findOne({
           _id: req.params.id,
-          customerId: req.customerId
+          customerId: req.customerId,
+          tenantId: normalizeTenantId(req.customer.tenantId)
         }).session(session);
         if (!order) {
           throw new ApiError(404, 'Order not found.');
@@ -8903,13 +10139,35 @@ app.get(
   }
 );
 
-// --- Sub-Part 4.9: 404 & Error Handler ---
+// --- Sub-Part 4.9: Frontend Static Assets, 404 & Error Handler ---
+
+const frontendDistPath = path.resolve(__dirname, '../frontend/dist');
+app.use(express.static(frontendDistPath));
+
+app.get('*', (req, res, next) => {
+  if (req.path.startsWith('/api') || req.path === '/health') {
+    return next();
+  }
+  res.sendFile(path.join(frontendDistPath, 'index.html'), (err) => {
+    if (err) next();
+  });
+});
 
 app.use((req, res) => {
   res.status(404).json({ error: 'Route not found.' });
 });
 
 app.use((err, req, res, next) => {
+  if (
+    err?.name === 'MongooseError' ||
+    err?.name === 'MongoNetworkError' ||
+    err?.name === 'MongoServerSelectionError' ||
+    (err?.message && err.message.includes('buffering timed out'))
+  ) {
+    return res.status(503).json({
+      error: 'Database unavailable. Request cannot be processed.'
+    });
+  }
   if (
     err instanceof DomainInvariantError ||
     err?.name === 'DomainInvariantError'
@@ -8946,6 +10204,8 @@ app.use((err, req, res, next) => {
 
 let server;
 let retentionCleanupTimer = null;
+let devDbRetryTimer = null;
+const DEV_DB_RETRY_INTERVAL_MS = 30000;
 
 async function connectDB() {
   try {
@@ -8956,13 +10216,39 @@ async function connectDB() {
     console.log('MongoDB connected.');
   } catch (err) {
     console.error('MongoDB connection error:', err.message);
-    await triggerDatabaseConnectionAlert(err.message);
+    await triggerDatabaseConnectionAlert(err.message).catch(() => {});
     throw err;
+  }
+}
+
+function scheduleDevDatabaseRetry() {
+  if (NODE_ENV === 'production' || devDbRetryTimer) {
+    return;
+  }
+  devDbRetryTimer = setInterval(async () => {
+    if (mongoose.connection.readyState === 1) {
+      clearInterval(devDbRetryTimer);
+      devDbRetryTimer = null;
+      return;
+    }
+    try {
+      await connectDB();
+      clearInterval(devDbRetryTimer);
+      devDbRetryTimer = null;
+    } catch {
+      // Logged by connectDB; next retry remains scheduled in development only.
+    }
+  }, DEV_DB_RETRY_INTERVAL_MS);
+  if (typeof devDbRetryTimer.unref === 'function') {
+    devDbRetryTimer.unref();
   }
 }
 
 mongoose.connection.on('disconnected', () => {
   triggerDatabaseConnectionAlert('MongoDB disconnected').catch(() => {});
+  if (NODE_ENV !== 'production') {
+    scheduleDevDatabaseRetry();
+  }
 });
 
 mongoose.connection.on('error', (err) => {
@@ -8970,8 +10256,8 @@ mongoose.connection.on('error', (err) => {
 });
 
 function startServer() {
-  server = app.listen(PORT, () => {
-    console.log(`Server running on port ${PORT} (${NODE_ENV})`);
+  server = app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Server running on http://0.0.0.0:${PORT} (${NODE_ENV})`);
   });
   server.requestTimeout = 30000;
   server.headersTimeout = 35000;
@@ -8994,6 +10280,10 @@ async function shutdown(signal) {
     clearInterval(retentionCleanupTimer);
     retentionCleanupTimer = null;
   }
+  if (devDbRetryTimer) {
+    clearInterval(devDbRetryTimer);
+    devDbRetryTimer = null;
+  }
   if (server) {
     server.close(async () => {
       await mongoose.connection.close();
@@ -9011,11 +10301,25 @@ process.on('SIGINT', () => shutdown('SIGINT'));
 
 if (require.main === module) {
   (async () => {
+    if (NODE_ENV === 'production') {
+      try {
+        await connectDB();
+        startServer();
+      } catch {
+        process.exit(1);
+      }
+      return;
+    }
+
+    startServer();
     try {
       await connectDB();
-      startServer();
-    } catch {
-      process.exit(1);
+    } catch (err) {
+      console.error(
+        'MongoDB unavailable in development — HTTP server running in DB-offline mode (DB-dependent routes return 503):',
+        err?.message || err
+      );
+      scheduleDevDatabaseRetry();
     }
   })();
 }
