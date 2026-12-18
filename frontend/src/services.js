@@ -2,6 +2,7 @@ const API_BASE = '/api';
 
 const CUSTOMER_SESSION_KEY = 'adb_customer_session_v1';
 const SELLER_SESSION_KEY = 'adb_seller_session_v1';
+const ADMIN_SESSION_KEY = 'adb_admin_session_v1';
 const CART_STORAGE_KEY = 'adb_cart_v1';
 
 export function formatMinorToPkr(amountMinor) {
@@ -40,8 +41,14 @@ export function decodeJwtPayload(token) {
   }
 }
 
+function getSessionKey(type) {
+  if (type === 'seller') return SELLER_SESSION_KEY;
+  if (type === 'admin') return ADMIN_SESSION_KEY;
+  return CUSTOMER_SESSION_KEY;
+}
+
 export function loadStoredSession(type) {
-  const key = type === 'seller' ? SELLER_SESSION_KEY : CUSTOMER_SESSION_KEY;
+  const key = getSessionKey(type);
   try {
     const raw = localStorage.getItem(key);
     if (!raw) return null;
@@ -56,7 +63,7 @@ export function loadStoredSession(type) {
 }
 
 export function saveStoredSession(type, session) {
-  const key = type === 'seller' ? SELLER_SESSION_KEY : CUSTOMER_SESSION_KEY;
+  const key = getSessionKey(type);
   try {
     if (!session) {
       localStorage.removeItem(key);
@@ -378,4 +385,123 @@ export async function updateOrderStatus(
       ...(cancellationReason ? { cancellationReason } : {})
     }
   });
+}
+
+// ---------- SuperAdmin Governance, Seller Verification, Payouts, Refunds & Audit ----------
+
+export async function adminLogin({ email, password }) {
+  return apiRequest('/admin/login', {
+    method: 'POST',
+    body: {
+      email: email.trim().toLowerCase(),
+      password
+    }
+  });
+}
+
+export async function getNotifications(
+  token,
+  { category = '', unreadOnly = false, allTenant = false, page = 1, limit = 50 } = {}
+) {
+  const params = new URLSearchParams();
+  params.set('page', String(page));
+  params.set('limit', String(limit));
+  if (category) params.set('category', category);
+  if (unreadOnly) params.set('unreadOnly', 'true');
+  if (allTenant) params.set('allTenant', 'true');
+  return apiRequest(`/notifications?${params.toString()}`, { token });
+}
+
+export async function markNotificationRead(token, notificationId) {
+  return apiRequest(`/notifications/${encodeURIComponent(notificationId)}/read`, {
+    method: 'PATCH',
+    token
+  });
+}
+
+export async function verifyCreator(token, creatorId) {
+  return apiRequest(`/admin/creators/${encodeURIComponent(creatorId)}/verify`, {
+    method: 'PATCH',
+    token
+  });
+}
+
+export async function setUserBlockStatus(
+  token,
+  userId,
+  { blocked, userType = 'CREATOR', reason = '' }
+) {
+  return apiRequest(`/superadmin/users/${encodeURIComponent(userId)}/block-status`, {
+    method: 'PATCH',
+    token,
+    body: {
+      blocked: Boolean(blocked),
+      userType,
+      ...(reason ? { reason } : {})
+    }
+  });
+}
+
+export async function getAdminPayouts(
+  token,
+  { status = '', creatorId = '', page = 1, limit = 40 } = {}
+) {
+  const params = new URLSearchParams();
+  params.set('page', String(page));
+  params.set('limit', String(limit));
+  if (status) params.set('status', status);
+  if (creatorId) params.set('creatorId', creatorId);
+  return apiRequest(`/admin/payouts?${params.toString()}`, { token });
+}
+
+export async function decideAdminPayout(
+  token,
+  payoutId,
+  { status, payoutReference = '', rejectionReason = '' }
+) {
+  return apiRequest(`/admin/payouts/${encodeURIComponent(payoutId)}`, {
+    method: 'PATCH',
+    token,
+    body: {
+      status,
+      ...(payoutReference.trim() ? { payoutReference: payoutReference.trim() } : {}),
+      ...(rejectionReason.trim() ? { rejectionReason: rejectionReason.trim() } : {})
+    }
+  });
+}
+
+export async function refundOrder(token, orderId, { reason = '', refundAmount } = {}) {
+  return apiRequest(`/orders/${encodeURIComponent(orderId)}/refund`, {
+    method: 'POST',
+    token,
+    body: {
+      ...(reason ? { reason } : {}),
+      ...(refundAmount !== undefined && refundAmount !== null
+        ? { refundAmount: Number(refundAmount) }
+        : {})
+    }
+  });
+}
+
+export async function recoverOrder(
+  token,
+  orderId,
+  { action, reason = '', paymentReference = '' }
+) {
+  return apiRequest(`/superadmin/orders/${encodeURIComponent(orderId)}/recover`, {
+    method: 'POST',
+    token,
+    body: {
+      action,
+      ...(reason ? { reason } : {}),
+      ...(paymentReference ? { paymentReference } : {})
+    }
+  });
+}
+
+export async function getAuditLogs(token, { page = 1, limit = 30 } = {}) {
+  const params = new URLSearchParams();
+  params.set('page', String(page));
+  params.set('limit', String(limit));
+  return apiRequest(`/audit-logs?${params.toString()}`, { token });
 }

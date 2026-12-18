@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { CheckoutModal, CustomerOrdersView } from './CustomerViews';
 import { SellerDashboard } from './SellerDashboard';
+import { SuperAdminDashboard } from './SuperAdminDashboard';
 import {
   formatMinorToPkr,
   getProductReviews,
@@ -63,6 +64,9 @@ export default function App() {
   );
   const [sellerSession, setSellerSession] = useState(() =>
     loadStoredSession('seller')
+  );
+  const [adminSession, setAdminSession] = useState(() =>
+    loadStoredSession('admin')
   );
 
   // Marketplace products state
@@ -134,6 +138,16 @@ export default function App() {
   const handleSellerLogout = () => {
     setSellerSession(null);
     saveStoredSession('seller', null);
+  };
+
+  const handleAdminAuthSuccess = (nextSession) => {
+    setAdminSession(nextSession);
+    saveStoredSession('admin', nextSession);
+  };
+
+  const handleAdminLogout = () => {
+    setAdminSession(null);
+    saveStoredSession('admin', null);
   };
 
   const categories = useMemo(() => {
@@ -333,6 +347,13 @@ export default function App() {
               onClick={() => setView('seller')}
             >
               Seller Studio
+            </button>
+            <button
+              type="button"
+              className={`nav-link ${view === 'admin' ? 'active' : ''}`}
+              onClick={() => setView('admin')}
+            >
+              SuperAdmin
             </button>
           </nav>
 
@@ -641,6 +662,15 @@ export default function App() {
             session={sellerSession}
             onAuthSuccess={handleSellerAuthSuccess}
             onLogout={handleSellerLogout}
+            onCatalogChanged={loadMarketplaceProducts}
+          />
+        )}
+
+        {view === 'admin' && (
+          <SuperAdminDashboard
+            session={adminSession}
+            onAuthSuccess={handleAdminAuthSuccess}
+            onLogout={handleAdminLogout}
             onCatalogChanged={loadMarketplaceProducts}
           />
         )}
