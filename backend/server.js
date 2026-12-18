@@ -5179,33 +5179,72 @@ if (NODE_ENV === 'production') {
   app.set('trust proxy', TRUST_PROXY_HOPS);
 }
 
+const cspDefaultDirectives = helmet.contentSecurityPolicy.getDefaultDirectives();
 if (NODE_ENV === 'production') {
-  app.use(helmet());
-} else {
-  const aiStudioPreviewOrigin =
-    process.env.AI_STUDIO_PREVIEW_ORIGIN || 'https://aistudio.google.com';
   app.use(
     helmet({
-      xFrameOptions: false,
       contentSecurityPolicy: {
         directives: {
-          ...helmet.contentSecurityPolicy.getDefaultDirectives(),
-          'frame-ancestors': ["'self'", aiStudioPreviewOrigin]
+          ...cspDefaultDirectives,
+          'img-src': ["'self'", 'data:', 'https:']
         }
       }
     })
   );
-}
-app.use(
-  cors({
-    origin(origin, callback) {
-      if (!origin) return callback(null, true);
-      if (ALLOWED_ORIGINS.includes(origin)) {
-        return callback(null, true);
+} else {
+  const aiStudioPreviewOrigin =
+    process.env.AI_STUDIO_PREVIEW_ORIGIN || 'https://aistudio.google.com';
+  const devDirectives = {
+    ...cspDefaultDirectives,
+    'img-src': ["'self'", 'data:', 'https:'],
+    'frame-ancestors': ["'self'", aiStudioPreviewOrigin]
+  };
+  delete devDirectives['upgrade-insecure-requests'];
+  app.use(
+    helmet({
+      xFrameOptions: false,
+      contentSecurityPolicy: {
+        directives: devDirectives
       }
-      return callback(new ApiError(403, 'Origin not allowed.'));
-    },
-    credentials: true
+    })
+  );
+}
+
+app.use(
+  cors((req, callback) => {
+    const origin = req.headers.origin;
+    if (!origin) {
+      return callback(null, { origin: true, credentials: true });
+    }
+    if (ALLOWED_ORIGINS.includes(origin)) {
+      return callback(null, { origin: true, credentials: true });
+    }
+    try {
+      const parsedOrigin = new URL(origin);
+      const reqHost = String(
+        req.headers['x-forwarded-host'] || req.headers.host || ''
+      )
+        .split(',')[0]
+        .trim()
+        .toLowerCase();
+      const reqProto = String(
+        req.headers['x-forwarded-proto'] || req.protocol || ''
+      )
+        .split(',')[0]
+        .trim()
+        .toLowerCase();
+      const originProto = parsedOrigin.protocol.replace(/:$/, '').toLowerCase();
+      if (
+        reqHost &&
+        parsedOrigin.host.toLowerCase() === reqHost &&
+        (!reqProto || originProto === reqProto)
+      ) {
+        return callback(null, { origin: true, credentials: true });
+      }
+    } catch {
+      // Malformed Origin header falls through to rejection
+    }
+    return callback(new ApiError(403, 'Origin not allowed.'));
   })
 );
 

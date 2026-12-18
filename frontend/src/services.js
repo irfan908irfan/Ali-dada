@@ -1,8 +1,6 @@
 const API_BASE = '/api';
 
-const CUSTOMER_SESSION_KEY = 'adb_customer_session_v1';
-const SELLER_SESSION_KEY = 'adb_seller_session_v1';
-const ADMIN_SESSION_KEY = 'adb_admin_session_v1';
+const memorySessionStore = new Map();
 const CART_STORAGE_KEY = 'adb_cart_v1';
 
 export function formatMinorToPkr(amountMinor) {
@@ -42,36 +40,26 @@ export function decodeJwtPayload(token) {
 }
 
 function getSessionKey(type) {
-  if (type === 'seller') return SELLER_SESSION_KEY;
-  if (type === 'admin') return ADMIN_SESSION_KEY;
-  return CUSTOMER_SESSION_KEY;
+  if (type === 'seller') return 'seller';
+  if (type === 'admin') return 'admin';
+  return 'customer';
 }
 
 export function loadStoredSession(type) {
   const key = getSessionKey(type);
-  try {
-    const raw = localStorage.getItem(key);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed.token !== 'string' || !parsed.token.trim()) {
-      return null;
-    }
-    return parsed;
-  } catch {
+  const parsed = memorySessionStore.get(key);
+  if (!parsed || typeof parsed.token !== 'string' || !parsed.token.trim()) {
     return null;
   }
+  return parsed;
 }
 
 export function saveStoredSession(type, session) {
   const key = getSessionKey(type);
-  try {
-    if (!session) {
-      localStorage.removeItem(key);
-    } else {
-      localStorage.setItem(key, JSON.stringify(session));
-    }
-  } catch {
-    // Ignore storage quota errors
+  if (!session) {
+    memorySessionStore.delete(key);
+  } else {
+    memorySessionStore.set(key, session);
   }
 }
 

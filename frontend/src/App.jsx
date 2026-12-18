@@ -14,9 +14,14 @@ import {
   submitProductReview
 } from './services';
 
+function isSafeHttpUrl(url) {
+  return typeof url === 'string' && /^https?:\/\//i.test(url.trim());
+}
+
 function ProductMedia({ product }) {
   const [imgFailed, setImgFailed] = useState(false);
-  const src = product.imageUrl || (Array.isArray(product.images) ? product.images[0] : '');
+  const rawSrc = product.imageUrl || (Array.isArray(product.images) ? product.images[0] : '');
+  const src = isSafeHttpUrl(rawSrc) ? rawSrc.trim() : '';
 
   if (src && !imgFailed) {
     return (

@@ -1,7 +1,7 @@
 # Security Summary
 
-**Reviewed Files**: 4 (`backend/server.js`, `backend/models/Order.js`, `backend/models/Payout.js`, `backend/models/UserModels.js`)
-**Issues Resolved**: 11
+**Reviewed Files**: 9 (`backend/server.js`, `backend/models/Order.js`, `backend/models/Payout.js`, `backend/models/UserModels.js`, `api/index.js`, `frontend/src/App.jsx`, `frontend/src/services.js`, `frontend/src/CustomerViews.jsx`, `frontend/src/SuperAdminDashboard.jsx`)
+**Issues Resolved**: 15
 
 ### Issues Resolved
 | Area | File | Line | What Was Happening | Impact | Status | How It Was Fixed |
@@ -16,6 +16,10 @@
 | Partial Refund History & Webhook Tracking | `backend/models/Order.js` | 4552 | `recordRefundAndClawback` checked only `lastRefundReference`, and the Stripe webhook compared single refund amounts against cumulative `order.refundAmount`, allowing duplicate replays of earlier partial refunds and blocking smaller subsequent partial refunds. | High | Fixed | Added `refundReferences: [String]` (protected from bulk overrides), checked both `lastRefundReference` and `refundReferences` plus existing `SettlementLedger` entries, and updated Stripe refund webhooks to deduplicate by unique refund ID and accumulate incremental refund amounts cleanly. |
 | Financial Record Physical Deletion | `backend/models/Order.js` | 1104 | Delivered orders (`DELETE_DELIVERED`) could still be removed via recovery routes, `CANCEL_AND_RESTORE` allowed cancelling partially refunded orders, and `Order`, `Payout`, `SettlementLedger`, `SubscriptionPayment`, `CouponRedemptionLog`, and `PaymentWebhookLog` lacked physical deletion guards. | Critical | Fixed | Blocked `deleteOne` (document and query), `deleteMany`, `findOneAndDelete`, and `bulkWrite` across all financial schemas (`403` / `FINANCIAL_DELETE_FORBIDDEN`), returned `403` for `DELETE_DELIVERED`, and blocked cancellation of refunded/partially refunded orders. |
 | Order Lifecycle Mutation Tenant Scope | `backend/server.js` | 9692 | Non-SuperAdmin order status updates and customer cancellations did not filter orders by the caller's `tenantId`. | High | Fixed | Enforced `tenantId` matching on `PATCH /api/orders/:id/status`, `POST /api/orders/:id/cancel`, and checkout payment update filters. |
+| Same-Origin CORS Blocking & CSP Image Policy | `backend/server.js` | 5182 | CORS rejected same-origin browser mutations whenever `ALLOWED_ORIGINS` did not repeat the deployment URL, and Helmet CSP blocked external HTTPS product photos (`img-src 'self' data:`). | Critical | Fixed | Permitted same-origin host/protocol requests alongside `ALLOWED_ORIGINS` while blocking cross-origin callers (`403`), and allowed `https:` image URLs in `img-src`. |
+| Legacy Wildcard CORS Root API Stub | `api/index.js` | 6 | Unused root `/api/index.js` exposed `cors({ origin: '*' })` and an unfiltered `products` collection read without tenant/active checks. | High | Fixed | Replaced the legacy stub with direct delegation to the hardened `backend/server.js` Express app and `connectDB`. |
+| Browser Session Token Persistence | `frontend/src/services.js` | 43 | Customer, Seller, and SuperAdmin JWT tokens were stored in `localStorage`, increasing exposure if browser storage is inspected by scripts. | Medium | Fixed | Moved auth sessions strictly to an in-memory `Map` while retaining non-sensitive cart items in `localStorage`. |
+| Image URL Scheme Validation | `frontend/src/App.jsx` | 17 | Product card image rendering accepted raw `imageUrl` strings without verifying safe `http:` / `https:` URL schemes on the client. | Low | Fixed | Added `isSafeHttpUrl` check in `ProductMedia` before passing URLs to `<img src>`. |
 
 ### Safeguards Verified
 | Area | File | How It's Protected |
@@ -126,3 +130,28 @@ Checkout computes the coupon funding split, sets `platformSubsidyMinor` so platf
 
 #### Conclusion
 **Fix Verified** - Financial orders, payouts, ledgers, webhook logs, and subscription/coupon records cannot be physically erased or destructively cancelled.
+
+---
+
+### 5. Legacy Wildcard Root Handler, Same-Origin CORS Enforcement & In-Memory Auth Sessions
+
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | Cross-Origin Exposure, Same-Origin Rejection & Client Token Storage |
+| Impact | High |
+| Affected File | `backend/server.js:5182`, `api/index.js:1`, `frontend/src/services.js:43`, `frontend/src/App.jsx:17` |
+| Test Scenario | Sending a browser request with `Origin: http://attacker.example` vs same-origin `Origin: http://127.0.0.1:3000`, checking `/api/index.js` delegation, verifying JWT tokens are absent from `localStorage`, and passing a `javascript:alert(1)` product image URL. |
+
+#### How It Was Fixed
+`backend/server.js` evaluates each request's `Origin` against explicit `ALLOWED_ORIGINS` or matching `Host` and scheme so same-origin browser calls succeed while third-party origins fail with `403`. `api/index.js` delegates directly to the hardened `backend/server.js` app, `frontend/src/services.js` retains auth tokens strictly in memory, and `frontend/src/App.jsx` restricts product images to `http://` or `https://` URLs.
+
+#### Step-by-Step Trace
+| Step | What Happens in the Code | Outcome |
+|---|---|---|
+| 1 | Same-origin browser request arrives with matching `Host` and scheme; untrusted `Origin: https://attacker.example` arrives | `cors` callback at `backend/server.js:5214` compares host/scheme -> Same-origin allowed, cross-origin rejected (**403**) |
+| 2 | Customer/Seller/SuperAdmin logs in via `services.js` | `saveStoredSession` stores `{ token, role }` in `memorySessionStore` -> `localStorage` remains free of JWTs |
+| 3 | Product item renders with non-HTTP `imageUrl` (`javascript:...`) | `isSafeHttpUrl` returns `false` -> Fallback SVG card renders with no executable URL |
+
+#### Conclusion
+**Fix Verified** - Cross-origin requests remain blocked, same-origin frontend mutations work without wildcard CORS, and browser storage no longer holds auth tokens.
