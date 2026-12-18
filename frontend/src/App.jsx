@@ -1,153 +1,959 @@
-import { useState } from "react";
+import { useEffect, useMemo, useState } from 'react';
+import { CheckoutModal, CustomerOrdersView } from './CustomerViews';
+import { SellerDashboard } from './SellerDashboard';
+import {
+  formatMinorToPkr,
+  getProductReviews,
+  getProducts,
+  getStoreBySlug,
+  loadStoredCart,
+  loadStoredSession,
+  saveStoredCart,
+  saveStoredSession,
+  submitProductReview
+} from './services';
 
-const STORES = [
-  { id: 1, name: "ALI DADA", owner: "M. Irfan", cat: "Kirana & Ghar", rating: 4.9, sales: "2.3k", img: "🛒", color: "#ff6b00", desc: "Desi Ghee, Chai, Chawal - Asli desi saman" },
-  { id: 2, name: "TechCraft", owner: "Ahmed Raza", cat: "Mobile & Tech", rating: 4.8, sales: "1.8k", img: "📱", color: "#2563eb", desc: "Mobile covers, chargers, earphones" },
-  { id: 3, name: "Fashion Hub", owner: "Ayesha Khan", cat: "Kapray & Fashion", rating: 4.7, sales: "3.1k", img: "👗", color: "#ec4899", desc: "Ladies suits, kurtis, dupattay" },
-  { id: 4, name: "ArtZone", owner: "Bilal Ahmed", cat: "Art & Handmade", rating: 4.9, sales: "950", img: "🎨", color: "#7c3aed", desc: "Handmade paintings, calligraphy" },
-  { id: 5, name: "Home Essentials", owner: "Fatima Ali", cat: "Ghar ka Saman", rating: 4.6, sales: "1.2k", img: "🏠", color: "#059669", desc: "Bartan, bed sheets, decoration" },
-  { id: 6, name: "Desi Foods", owner: "Ustad Ghaffar", cat: "Khanay Peenay", rating: 5.0, sales: "4.5k", img: "🍯", color: "#d97706", desc: "Shehed, achar, desi murabba" },
-];
+function ProductMedia({ product }) {
+  const [imgFailed, setImgFailed] = useState(false);
+  const src = product.imageUrl || (Array.isArray(product.images) ? product.images[0] : '');
 
-const PRODUCTS = [
-  { id: 1, storeId: 1, name: "Ali Dada Special Chai", price: 250, old: 350, img: "🍵", tag: "Best Seller" },
-  { id: 2, storeId: 1, name: "Desi Ghee 1kg", price: 1800, old: 2200, img: "🧈", tag: "Ramzan Offer" },
-  { id: 3, storeId: 1, name: "Basmati Chawal 5kg", price: 1450, old: 1700, img: "🍚", tag: "New" },
-  { id: 4, storeId: 2, name: "Wireless Earphones", price: 1499, old: 2500, img: "🎧", tag: "Hot" },
-  { id: 5, storeId: 2, name: "Fast Charger 25W", price: 999, old: 1500, img: "🔌", tag: "New" },
-  { id: 6, storeId: 3, name: "Ladies Lawn Suit", price: 2200, old: 3200, img: "👗", tag: "Eid Collection" },
-  { id: 7, storeId: 3, name: "Men Kurta", price: 1800, old: 2400, img: "👕", tag: "New" },
-  { id: 8, storeId: 4, name: "Handmade Painting", price: 3500, old: 5000, img: "🖼️", tag: "Unique" },
-  { id: 9, storeId: 5, name: "Bed Sheet Double", price: 1650, old: 2200, img: "🛏️", tag: "Best Seller" },
-  { id: 10, storeId: 6, name: "Khalis Shehed 1kg", price: 1950, old: 2600, img: "🍯", tag: "Khalis" },
-  { id: 11, storeId: 6, name: "Mix Achar 1kg", price: 650, old: 850, img: "🥒", tag: "Desi" },
-  { id: 12, storeId: 2, name: "Mobile Cover", price: 450, old: 700, img: "📱", tag: "New" },
-];
-
-export default function App() {
-  const [view, setView] = useState("home");
-  const [activeStore, setActiveStore] = useState(null);
-  const [cart, setCart] = useState([]);
-  const [showCart, setShowCart] = useState(false);
-  const [showCheckout, setShowCheckout] = useState(false);
-  const [search, setSearch] = useState("");
-  const [pay, setPay] = useState("COD");
-
-  const addToCart = (p) => setCart([...cart, p]);
-  const total = cart.reduce((s, p) => s + p.price, 0);
-  const storeProducts = activeStore ? PRODUCTS.filter(p => p.storeId === activeStore.id) : PRODUCTS;
-  const filteredStores = STORES.filter(s => s.name.toLowerCase().includes(search.toLowerCase()) || s.cat.toLowerCase().includes(search.toLowerCase()));
-
-  const openStore = (s) => { setActiveStore(s); setView("store"); window.scrollTo(0, 0); };
+  if (src && !imgFailed) {
+    return (
+      <div className="product-media">
+        <img
+          src={src}
+          alt={product.name}
+          referrerPolicy="no-referrer"
+          onError={() => setImgFailed(true)}
+        />
+      </div>
+    );
+  }
 
   return (
-    <div style={{ fontFamily: "system-ui", background: "#f8f9fa", minHeight: "100vh" }}>
-      {/* HEADER */}
-      <div style={{ background: "#111827", color: "#fff", padding: "12px 16px", position: "sticky", top: 0, zIndex: 10 }}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", maxWidth: 1100, margin: "0 auto" }}>
-          <div onClick={() => setView("home")} style={{ cursor: "pointer", fontWeight: 800, fontSize: 20 }}>🛍️ <span style={{ color: "#ff6b00" }}>ALI DADA</span> BAZAAR</div>
-          <div style={{ display: "flex", gap: 10 }}>
-            <button onClick={() => setShowCart(true)} style={{ background: "#ff6b00", color: "#fff", border: "none", padding: "8px 14px", borderRadius: 20, fontWeight: 700 }}>🛒 Cart ({cart.length})</button>
-          </div>
+    <div className="product-media">
+      <div className="product-media-fallback">
+        <svg
+          width="36"
+          height="36"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.5"
+          aria-hidden="true"
+        >
+          <path d="M6 7h12l1 13H5L6 7Z" />
+          <path d="M9 7a3 3 0 0 1 6 0" />
+        </svg>
+        <div style={{ fontSize: 13, fontWeight: 600, marginTop: 8 }}>
+          {product.category || 'Product'}
         </div>
-        <div style={{ maxWidth: 1100, margin: "12px auto 0" }}>
-          <input value={search} onChange={e => setSearch(e.target.value)} placeholder="🔍 Bazaar me dhoondo - Chai, Ghee, Suit, Mobile..." style={{ width: "100%", padding: "11px 14px", borderRadius: 12, border: "none", fontSize: 14 }} />
+        <div className="font-mono" style={{ fontSize: 11, opacity: 0.75, marginTop: 2 }}>
+          {product.sku}
         </div>
       </div>
-
-      {view === "home" && (
-        <div style={{ maxWidth: 1100, margin: "0 auto", padding: "16px" }}>
-          <div style={{ background: "linear-gradient(135deg,#ff6b00,#ff9a3d)", color: "#fff", borderRadius: 18, padding: 22 }}>
-            <h1 style={{ margin: 0, fontSize: 26 }}>Discover Unique Creations<br />from Amazing Creators ✨</h1>
-            <p style={{ opacity: 0.9 }}>Sab Dukaanain Ek Jagah - Kirana, Fashion, Tech, Food</p>
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}><span style={{ background: "rgba(255,255,255,.25)", padding: "6px 12px", borderRadius: 20 }}>🔥 Ramzan Offer</span><span style={{ background: "rgba(255,255,255,.25)", padding: "6px 12px", borderRadius: 20 }}>🚚 Free Delivery 2000+</span><span style={{ background: "rgba(255,255,255,.25)", padding: "6px 12px", borderRadius: 20 }}>💰 COD Available</span></div>
-          </div>
-
-          <h2 style={{ margin: "22px 0 12px" }}>🏆 Top Creator Stores</h2>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(160px,1fr))", gap: 12 }}>
-            {filteredStores.map(s => (
-              <div key={s.id} onClick={() => openStore(s)} style={{ background: "#fff", borderRadius: 16, padding: 14, cursor: "pointer", textAlign: "center", boxShadow: "0 2px 10px rgba(0,0,0,.06)" }}>
-                <div style={{ fontSize: 38 }}>{s.img}</div>
-                <div style={{ fontWeight: 800 }}>{s.name}</div>
-                <div style={{ fontSize: 12, color: "#666" }}>{s.cat}</div>
-                <div style={{ fontSize: 12, marginTop: 4 }}>⭐ {s.rating} • {s.sales} sales</div>
-                <div style={{ background: s.color, color: "#fff", padding: "6px", borderRadius: 8, marginTop: 8, fontSize: 12, fontWeight: 700 }}>Visit Store →</div>
-              </div>
-            ))}
-          </div>
-
-          <h2 style={{ margin: "22px 0 12px" }}>🔥 Trending Products - Pooray Bazaar Se</h2>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(160px,1fr))", gap: 12 }}>
-            {PRODUCTS.map(p => {
-              const st = STORES.find(s => s.id === p.storeId);
-              return (
-                <div key={p.id} style={{ background: "#fff", borderRadius: 16, overflow: "hidden", boxShadow: "0 2px 10px rgba(0,0,0,.06)" }}>
-                  <div style={{ fontSize: 42, textAlign: "center", padding: "14px 0", background: "#fff7ed" }}>{p.img}<div style={{ fontSize: 11, background: "#ff6b00", color: "#fff", display: "inline-block", padding: "2px 8px", borderRadius: 10 }}>{p.tag}</div></div>
-                  <div style={{ padding: 10 }}>
-                    <div style={{ fontSize: 11, color: "#ff6b00", fontWeight: 700 }}>{st?.name}</div>
-                    <div style={{ fontWeight: 700, fontSize: 13, minHeight: 32 }}>{p.name}</div>
-                    <div><b>Rs {p.price}</b> <s style={{ color: "#999", fontSize: 12 }}>Rs {p.old}</s></div>
-                    <button onClick={() => addToCart(p)} style={{ width: "100%", background: "#111827", color: "#fff", border: "none", padding: "8px", borderRadius: 8, marginTop: 6, fontWeight: 700 }}>Add to Cart</button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      )}
-
-      {view === "store" && activeStore && (
-        <div style={{ maxWidth: 1100, margin: "0 auto", padding: 16 }}>
-          <button onClick={() => setView("home")} style={{ border: "none", background: "#fff", padding: "8px 12px", borderRadius: 8 }}>← Back to Bazaar</button>
-          <div style={{ background: activeStore.color, color: "#fff", borderRadius: 18, padding: 20, marginTop: 12, display: "flex", gap: 14, alignItems: "center" }}>
-            <div style={{ fontSize: 56 }}>{activeStore.img}</div>
-            <div><h2 style={{ margin: 0 }}>{activeStore.name}</h2><p style={{ margin: "4px 0", opacity: 0.9 }}>{activeStore.desc}</p><span>⭐ {activeStore.rating} • {activeStore.sales} sales • Owner: {activeStore.owner}</span></div>
-          </div>
-          <h3 style={{ marginTop: 18 }}>Products from {activeStore.name}</h3>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(160px,1fr))", gap: 12 }}>
-            {storeProducts.map(p => (
-              <div key={p.id} style={{ background: "#fff", borderRadius: 16, padding: 12, textAlign: "center" }}>
-                <div style={{ fontSize: 44 }}>{p.img}</div>
-                <div style={{ fontWeight: 700 }}>{p.name}</div>
-                <div><b>Rs {p.price}</b> <s style={{ color: "#999" }}>Rs {p.old}</s></div>
-                <button onClick={() => addToCart(p)} style={{ width: "100%", background: "#ff6b00", color: "#fff", border: "none", padding: "8px", borderRadius: 8, marginTop: 6, fontWeight: 700 }}>Add to Cart</button>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* CART */}
-      {showCart && (
-        <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,.5)", display: "flex", justifyContent: "flex-end", zIndex: 20 }}>
-          <div style={{ background: "#fff", width: 360, maxWidth: "90%", padding: 18, overflowY: "auto" }}>
-            <div style={{ display: "flex", justifyContent: "space-between" }}><h3>🛒 Cart ({cart.length})</h3><button onClick={() => setShowCart(false)}>✕</button></div>
-            {cart.length === 0 ? <p>Cart khaali hai, Bazaar se kuch lo!</p> : cart.map((p, i) => <div key={i} style={{ display: "flex", justifyContent: "space-between", padding: "8px 0", borderBottom: "1px solid #eee" }}><span>{p.img} {p.name}</span><b>Rs {p.price}</b></div>)}
-            <h3>Total: Rs {total}</h3>
-            <p style={{ fontSize: 13, color: "#059669" }}>{total >= 2000 ? "✅ Free Delivery!" : `Free Delivery ke liye Rs ${2000 - total} aur lo`}</p>
-            <button onClick={() => { setShowCart(false); setShowCheckout(true); }} style={{ width: "100%", background: "#ff6b00", color: "#fff", border: "none", padding: "12px", borderRadius: 10, fontWeight: 800 }}>Checkout →</button>
-          </div>
-        </div>
-      )}
-
-      {/* CHECKOUT */}
-      {showCheckout && (
-        <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,.5)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 30, padding: 16 }}>
-          <div style={{ background: "#fff", borderRadius: 16, padding: 20, width: 400, maxWidth: "100%" }}>
-            <h3>Checkout - ALI DADA BAZAAR</h3>
-            <p>Total: <b>Rs {total}</b></p>
-            <label>Naam</label><input placeholder="Apna naam" style={{ width: "100%", padding: 10, margin: "4px 0 10px", borderRadius: 8, border: "1px solid #ddd" }} />
-            <label>Phone</label><input placeholder="03XXXXXXXXX" style={{ width: "100%", padding: 10, margin: "4px 0 10px", borderRadius: 8, border: "1px solid #ddd" }} />
-            <label>Address</label><input placeholder="Ghar ka address, Bahawalpur" style={{ width: "100%", padding: 10, margin: "4px 0 10px", borderRadius: 8, border: "1px solid #ddd" }} />
-            <p><b>Payment:</b></p>
-            {["COD", "JAZZCASH", "EASYPAISA"].map(m => <label key={m} style={{ display: "block", padding: "8px", border: pay === m ? "2px solid #ff6b00" : "1px solid #ddd", borderRadius: 8, marginBottom: 6 }}><input type="radio" checked={pay === m} onChange={() => setPay(m)} /> {m === "COD" ? "💵 Cash on Delivery" : m === "JAZZCASH" ? "📱 JazzCash" : "📱 EasyPaisa"}</label>)}
-            <button onClick={() => { alert("Shukriya! Order mil gaya! " + pay + " se Rs " + total); setCart([]); setShowCheckout(false); setView("home"); }} style={{ width: "100%", background: "#059669", color: "#fff", border: "none", padding: "12px", borderRadius: 10, fontWeight: 800, marginTop: 8 }}>Place Order - Rs {total}</button>
-            <button onClick={() => setShowCheckout(false)} style={{ width: "100%", marginTop: 8, padding: 10, borderRadius: 10 }}>Cancel</button>
-          </div>
-        </div>
-      )}
-
-      <div style={{ textAlign: "center", padding: 20, color: "#666", fontSize: 13 }}>ALI DADA BAZAAR • Bahawalpur • JazzCash | EasyPaisa | COD • Creator Wallet | Admin Dashboard</div>
     </div>
   );
-   }
+}
+
+export default function App() {
+  const [view, setView] = useState('marketplace');
+  const [customerSession, setCustomerSession] = useState(() =>
+    loadStoredSession('customer')
+  );
+  const [sellerSession, setSellerSession] = useState(() =>
+    loadStoredSession('seller')
+  );
+
+  // Marketplace products state
+  const [products, setProducts] = useState([]);
+  const [productsLoading, setProductsLoading] = useState(true);
+  const [productsError, setProductsError] = useState('');
+  const [search, setSearch] = useState('');
+  const [selectedCategory, setSelectedCategory] = useState('ALL');
+
+  // Storefront lookup state (GET /api/store/:slug)
+  const [storeSlugInput, setStoreSlugInput] = useState('');
+  const [activeStore, setActiveStore] = useState(null);
+  const [storeProducts, setStoreProducts] = useState([]);
+  const [storeLoading, setStoreLoading] = useState(false);
+  const [storeError, setStoreError] = useState('');
+
+  // Product detail & reviews modal state
+  const [detailProduct, setDetailProduct] = useState(null);
+  const [selectedVariantId, setSelectedVariantId] = useState('');
+  const [reviewsData, setReviewsData] = useState(null);
+  const [reviewsLoading, setReviewsLoading] = useState(false);
+  const [reviewsError, setReviewsError] = useState('');
+  const [reviewRating, setReviewRating] = useState(5);
+  const [reviewComment, setReviewComment] = useState('');
+  const [reviewSubmitting, setReviewSubmitting] = useState(false);
+  const [reviewFeedback, setReviewFeedback] = useState('');
+
+  // Cart & Checkout
+  const [cart, setCart] = useState(() => loadStoredCart());
+  const [showCart, setShowCart] = useState(false);
+  const [showCheckout, setShowCheckout] = useState(false);
+
+  const loadMarketplaceProducts = async () => {
+    setProductsLoading(true);
+    setProductsError('');
+    try {
+      const data = await getProducts({ limit: 60 });
+      setProducts(Array.isArray(data.products) ? data.products : []);
+    } catch (err) {
+      setProductsError(err.message || 'Unable to load products from backend.');
+    } finally {
+      setProductsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadMarketplaceProducts();
+  }, []);
+
+  useEffect(() => {
+    saveStoredCart(cart);
+  }, [cart]);
+
+  const handleCustomerAuthSuccess = (nextSession) => {
+    setCustomerSession(nextSession);
+    saveStoredSession('customer', nextSession);
+  };
+
+  const handleCustomerLogout = () => {
+    setCustomerSession(null);
+    saveStoredSession('customer', null);
+  };
+
+  const handleSellerAuthSuccess = (nextSession) => {
+    setSellerSession(nextSession);
+    saveStoredSession('seller', nextSession);
+  };
+
+  const handleSellerLogout = () => {
+    setSellerSession(null);
+    saveStoredSession('seller', null);
+  };
+
+  const categories = useMemo(() => {
+    const set = new Set();
+    for (const p of products) {
+      if (p.category) set.add(p.category);
+    }
+    return ['ALL', ...Array.from(set)];
+  }, [products]);
+
+  const filteredProducts = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return products.filter((p) => {
+      if (selectedCategory !== 'ALL' && p.category !== selectedCategory) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        String(p.name || '').toLowerCase().includes(q) ||
+        String(p.category || '').toLowerCase().includes(q) ||
+        String(p.brand || '').toLowerCase().includes(q) ||
+        String(p.sku || '').toLowerCase().includes(q)
+      );
+    });
+  }, [products, selectedCategory, search]);
+
+  const addToCart = (product, variant = null) => {
+    const availableStock = variant ? Number(variant.stock || 0) : Number(product.stock || 0);
+    if (availableStock <= 0) return;
+
+    const unitPriceMinor =
+      Number(product.price || 0) + Number(variant?.additionalPrice || 0);
+    const variantId = variant?._id || '';
+    const variantLabel = variant
+      ? [variant.size, variant.color, variant.material, variant.style]
+          .filter(Boolean)
+          .join(' / ')
+      : '';
+
+    setCart((prev) => {
+      const idx = prev.findIndex(
+        (item) =>
+          item.productId === product._id &&
+          String(item.variantId || '') === String(variantId)
+      );
+      if (idx >= 0) {
+        const next = [...prev];
+        const nextQty = Math.min(availableStock, next[idx].quantity + 1);
+        next[idx] = { ...next[idx], quantity: nextQty };
+        return next;
+      }
+      return [
+        ...prev,
+        {
+          productId: product._id,
+          creatorId: product.creatorId,
+          tenantId: product.tenantId || 'default-tenant',
+          variantId,
+          variantLabel,
+          name: product.name,
+          sku: variant?.sku || product.sku,
+          price: unitPriceMinor,
+          stock: availableStock,
+          imageUrl: product.imageUrl || '',
+          quantity: 1
+        }
+      ];
+    });
+  };
+
+  const updateCartQty = (productId, variantId, delta) => {
+    setCart((prev) =>
+      prev
+        .map((item) => {
+          if (
+            item.productId === productId &&
+            String(item.variantId || '') === String(variantId || '')
+          ) {
+            const nextQty = Math.min(item.stock || 999, item.quantity + delta);
+            return { ...item, quantity: nextQty };
+          }
+          return item;
+        })
+        .filter((item) => item.quantity > 0)
+    );
+  };
+
+  const cartItemCount = cart.reduce((sum, item) => sum + item.quantity, 0);
+  const cartSubtotalMinor = cart.reduce(
+    (sum, item) => sum + Number(item.price || 0) * Number(item.quantity || 1),
+    0
+  );
+
+  const openProductDetail = async (product) => {
+    setDetailProduct(product);
+    setSelectedVariantId(
+      Array.isArray(product.variants) && product.variants.length > 0
+        ? product.variants[0]._id
+        : ''
+    );
+    setReviewsData(null);
+    setReviewsError('');
+    setReviewFeedback('');
+    setReviewsLoading(true);
+    try {
+      const data = await getProductReviews(product._id);
+      setReviewsData(data);
+    } catch (err) {
+      setReviewsError(err.message || 'Unable to load product reviews.');
+    } finally {
+      setReviewsLoading(false);
+    }
+  };
+
+  const handleSubmitReview = async (e) => {
+    e.preventDefault();
+    if (!customerSession?.token || !detailProduct) return;
+    setReviewSubmitting(true);
+    setReviewFeedback('');
+    setReviewsError('');
+    try {
+      const res = await submitProductReview(customerSession.token, detailProduct._id, {
+        rating: reviewRating,
+        comment: reviewComment
+      });
+      setReviewFeedback(res.message || 'Review saved.');
+      setReviewComment('');
+      const refreshed = await getProductReviews(detailProduct._id);
+      setReviewsData(refreshed);
+    } catch (err) {
+      setReviewsError(err.message || 'Unable to submit review.');
+    } finally {
+      setReviewSubmitting(false);
+    }
+  };
+
+  const handleLookupStore = async (e) => {
+    e.preventDefault();
+    if (!storeSlugInput.trim()) return;
+    setStoreLoading(true);
+    setStoreError('');
+    try {
+      const res = await getStoreBySlug(storeSlugInput.trim());
+      setActiveStore(res.store || null);
+      setStoreProducts(Array.isArray(res.products) ? res.products : []);
+    } catch (err) {
+      setActiveStore(null);
+      setStoreProducts([]);
+      setStoreError(err.message || 'Store not found.');
+    } finally {
+      setStoreLoading(false);
+    }
+  };
+
+  const activeVariant =
+    detailProduct?.variants?.find((v) => String(v._id) === String(selectedVariantId)) ||
+    null;
+
+  return (
+    <div>
+      {/* Top Bar Contract: strictly 3 zones */}
+      <header className="site-header">
+        <div className="header-inner">
+          <button
+            type="button"
+            className="brand-wordmark"
+            onClick={() => setView('marketplace')}
+          >
+            <span>ALI DADA</span> BAZAAR
+          </button>
+
+          <nav className="header-nav" aria-label="Primary">
+            <button
+              type="button"
+              className={`nav-link ${view === 'marketplace' ? 'active' : ''}`}
+              onClick={() => setView('marketplace')}
+            >
+              Marketplace
+            </button>
+            <button
+              type="button"
+              className={`nav-link ${view === 'store' ? 'active' : ''}`}
+              onClick={() => setView('store')}
+            >
+              Store Lookup
+            </button>
+            <button
+              type="button"
+              className={`nav-link ${view === 'orders' ? 'active' : ''}`}
+              onClick={() => setView('orders')}
+            >
+              {customerSession?.token ? 'My Orders' : 'Customer Account'}
+            </button>
+            <button
+              type="button"
+              className={`nav-link ${view === 'seller' ? 'active' : ''}`}
+              onClick={() => setView('seller')}
+            >
+              Seller Studio
+            </button>
+          </nav>
+
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            onClick={() => setShowCart(true)}
+          >
+            Cart ({cartItemCount})
+          </button>
+        </div>
+      </header>
+
+      <main className="main-content">
+        {view === 'marketplace' && (
+          <div>
+            <section className="hero-banner">
+              <div>
+                <div className="hero-kicker">Multi-Vendor Creator Marketplace</div>
+                <h1 className="hero-title">Verified Creators, Live Inventory, Real Orders.</h1>
+                <p className="hero-subtitle">
+                  Browse live storefront listings from verified sellers with cash on
+                  delivery, JazzCash, EasyPaisa, and Stripe intent checkout.
+                </p>
+                <div className="hero-meta-line">
+                  <span>COD Supported</span>
+                  <span aria-hidden="true">·</span>
+                  <span>JazzCash & EasyPaisa</span>
+                  <span aria-hidden="true">·</span>
+                  <span>Order Tracking</span>
+                </div>
+              </div>
+
+              <div className="hero-search-panel">
+                <label className="form-label" htmlFor="bazaar-search" style={{ color: '#fff' }}>
+                  Search Marketplace Products
+                </label>
+                <input
+                  id="bazaar-search"
+                  className="input"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Search by name, category, brand, or SKU..."
+                />
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btn btn-outline btn-sm"
+                    onClick={loadMarketplaceProducts}
+                    disabled={productsLoading}
+                  >
+                    {productsLoading ? 'Loading...' : 'Refresh Catalog'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => setView('seller')}
+                  >
+                    Open Seller Studio
+                  </button>
+                </div>
+              </div>
+            </section>
+
+            <div className="toolbar-row">
+              <div className="segmented-control" role="tablist" aria-label="Product categories">
+                {categories.map((cat) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    role="tab"
+                    aria-selected={selectedCategory === cat}
+                    className={`segmented-btn ${selectedCategory === cat ? 'active' : ''}`}
+                    onClick={() => setSelectedCategory(cat)}
+                  >
+                    {cat === 'ALL' ? 'All Categories' : cat}
+                  </button>
+                ))}
+              </div>
+
+              <span className="section-meta tabular-nums">
+                Showing {filteredProducts.length} of {products.length} products
+              </span>
+            </div>
+
+            <div className="section-header">
+              <h2 className="section-title">Marketplace Catalog</h2>
+              <span className="section-meta">Live MongoDB inventory</span>
+            </div>
+
+            {productsError && (
+              <div className="alert alert-error">
+                {productsError}{' '}
+                <button
+                  type="button"
+                  className="btn btn-outline btn-sm"
+                  style={{ marginLeft: 10 }}
+                  onClick={loadMarketplaceProducts}
+                >
+                  Retry
+                </button>
+              </div>
+            )}
+
+            {productsLoading ? (
+              <div className="surface-card">Loading live catalog from backend...</div>
+            ) : filteredProducts.length === 0 ? (
+              <div className="empty-state">
+                <p style={{ marginTop: 0 }}>
+                  {products.length === 0
+                    ? 'No active products are listed in the database yet.'
+                    : 'No products matched your current search or category filter.'}
+                </p>
+                {products.length === 0 && (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => setView('seller')}
+                  >
+                    Sign In as Seller to Add Products
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="product-grid">
+                {filteredProducts.map((product) => {
+                  const hasVariants =
+                    Array.isArray(product.variants) && product.variants.length > 0;
+                  const outOfStock = !hasVariants && Number(product.stock || 0) <= 0;
+
+                  return (
+                    <article key={product._id} className="product-card">
+                      <ProductMedia product={product} />
+                      <div className="product-body">
+                        <div className="meta-line">
+                          <span>{product.category}</span>
+                          {product.brand && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span>{product.brand}</span>
+                            </>
+                          )}
+                          <span aria-hidden="true">·</span>
+                          <span>
+                            {hasVariants
+                              ? `${product.variants.length} variants`
+                              : outOfStock
+                                ? 'Out of stock'
+                                : `In stock (${product.stock})`}
+                          </span>
+                        </div>
+
+                        <button
+                          type="button"
+                          className="product-title-btn"
+                          onClick={() => openProductDetail(product)}
+                        >
+                          {product.name}
+                        </button>
+
+                        <div className="product-price-row">
+                          <div>
+                            <span className="price-primary tabular-nums">
+                              {formatMinorToPkr(product.price)}
+                            </span>
+                            {Number(product.compareAtPrice || 0) > Number(product.price || 0) && (
+                              <span className="price-compare tabular-nums">
+                                {formatMinorToPkr(product.compareAtPrice)}
+                              </span>
+                            )}
+                          </div>
+
+                          {hasVariants ? (
+                            <button
+                              type="button"
+                              className="btn btn-dark btn-sm"
+                              onClick={() => openProductDetail(product)}
+                            >
+                              Select Option
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn btn-dark btn-sm"
+                              disabled={outOfStock}
+                              onClick={() => addToCart(product, null)}
+                            >
+                              {outOfStock ? 'Sold Out' : 'Add to Cart'}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {view === 'store' && (
+          <div>
+            <div className="section-header" style={{ marginTop: 0 }}>
+              <h2 className="section-title">Verified Storefront Lookup</h2>
+              <span className="section-meta">Load any store by slug</span>
+            </div>
+
+            <form
+              onSubmit={handleLookupStore}
+              className="surface-card"
+              style={{ display: 'flex', gap: 10, marginBottom: 20, flexWrap: 'wrap' }}
+            >
+              <input
+                className="input"
+                style={{ flex: 1, minWidth: 240 }}
+                value={storeSlugInput}
+                onChange={(e) => setStoreSlugInput(e.target.value)}
+                placeholder="Enter creator store slug (e.g. ali-dada-kirana)"
+                required
+              />
+              <button type="submit" className="btn btn-primary" disabled={storeLoading}>
+                {storeLoading ? 'Loading Store...' : 'Visit Store'}
+              </button>
+            </form>
+
+            {storeError && <div className="alert alert-error">{storeError}</div>}
+
+            {activeStore ? (
+              <div>
+                <div className="surface-card" style={{ marginBottom: 20 }}>
+                  <h3 style={{ marginBottom: 6 }}>{activeStore.storeName}</h3>
+                  <div className="meta-line">
+                    <span>Owner: {activeStore.ownerName}</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono">/{activeStore.storeSlug}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>Plan: {activeStore.subscriptionPlan}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{activeStore.isVerified ? 'Verified Store' : 'Unverified'}</span>
+                  </div>
+                </div>
+
+                {storeProducts.length === 0 ? (
+                  <div className="empty-state">
+                    This store has no active products listed yet.
+                  </div>
+                ) : (
+                  <div className="product-grid">
+                    {storeProducts.map((product) => (
+                      <article key={product._id} className="product-card">
+                        <ProductMedia product={product} />
+                        <div className="product-body">
+                          <div className="meta-line">
+                            <span>{product.category}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>Stock: {product.stock}</span>
+                          </div>
+                          <button
+                            type="button"
+                            className="product-title-btn"
+                            onClick={() => openProductDetail(product)}
+                          >
+                            {product.name}
+                          </button>
+                          <div className="product-price-row">
+                            <span className="price-primary tabular-nums">
+                              {formatMinorToPkr(product.price)}
+                            </span>
+                            <button
+                              type="button"
+                              className="btn btn-dark btn-sm"
+                              disabled={Number(product.stock || 0) <= 0}
+                              onClick={() => addToCart(product, null)}
+                            >
+                              Add to Cart
+                            </button>
+                          </div>
+                        </div>
+                      </article>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ) : (
+              !storeLoading &&
+              !storeError && (
+                <div className="empty-state">
+                  Enter a verified seller store slug above to browse their dedicated
+                  storefront catalog.
+                </div>
+              )
+            )}
+          </div>
+        )}
+
+        {view === 'orders' && (
+          <CustomerOrdersView
+            session={customerSession}
+            onAuthSuccess={handleCustomerAuthSuccess}
+            onLogout={handleCustomerLogout}
+          />
+        )}
+
+        {view === 'seller' && (
+          <SellerDashboard
+            session={sellerSession}
+            onAuthSuccess={handleSellerAuthSuccess}
+            onLogout={handleSellerLogout}
+            onCatalogChanged={loadMarketplaceProducts}
+          />
+        )}
+      </main>
+
+      {/* Product Detail & Reviews Modal */}
+      {detailProduct && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={detailProduct.name}
+        >
+          <div className="modal-panel">
+            <div className="modal-header">
+              <h3>{detailProduct.name}</h3>
+              <button
+                type="button"
+                className="btn btn-outline btn-sm"
+                onClick={() => setDetailProduct(null)}
+              >
+                Close
+              </button>
+            </div>
+
+            <div className="meta-line" style={{ marginBottom: 12 }}>
+              <span>{detailProduct.category}</span>
+              <span aria-hidden="true">·</span>
+              <span className="font-mono">{detailProduct.sku}</span>
+              {detailProduct.brand && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>{detailProduct.brand}</span>
+                </>
+              )}
+            </div>
+
+            {detailProduct.description && (
+              <p style={{ marginTop: 0, color: 'var(--ink-secondary)' }}>
+                {detailProduct.description}
+              </p>
+            )}
+
+            {Array.isArray(detailProduct.variants) && detailProduct.variants.length > 0 && (
+              <div className="form-field" style={{ marginBottom: 14 }}>
+                <label className="form-label" htmlFor="variant-select">
+                  Select Variant
+                </label>
+                <select
+                  id="variant-select"
+                  className="select"
+                  value={selectedVariantId}
+                  onChange={(e) => setSelectedVariantId(e.target.value)}
+                >
+                  {detailProduct.variants.map((v) => (
+                    <option key={v._id} value={v._id}>
+                      {[v.size, v.color, v.material, v.style].filter(Boolean).join(' / ') ||
+                        v.sku}{' '}
+                      ({formatMinorToPkr(
+                        Number(detailProduct.price || 0) + Number(v.additionalPrice || 0)
+                      )}{' '}
+                      · Stock {v.stock})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                padding: '12px 0',
+                borderTop: '1px solid var(--border-hairline)',
+                borderBottom: '1px solid var(--border-hairline)',
+                marginBottom: 16
+              }}
+            >
+              <strong className="price-primary tabular-nums" style={{ fontSize: 18 }}>
+                {formatMinorToPkr(
+                  Number(detailProduct.price || 0) +
+                    Number(activeVariant?.additionalPrice || 0)
+                )}
+              </strong>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={
+                  activeVariant
+                    ? Number(activeVariant.stock || 0) <= 0
+                    : Number(detailProduct.stock || 0) <= 0
+                }
+                onClick={() => {
+                  addToCart(detailProduct, activeVariant);
+                  setDetailProduct(null);
+                  setShowCart(true);
+                }}
+              >
+                Add to Cart
+              </button>
+            </div>
+
+            <h4 style={{ marginBottom: 8 }}>Customer Reviews</h4>
+            {reviewsLoading ? (
+              <p className="meta-line">Loading reviews...</p>
+            ) : reviewsError ? (
+              <div className="alert alert-error">{reviewsError}</div>
+            ) : (
+              <div>
+                <p className="meta-line" style={{ marginBottom: 10 }}>
+                  Average {reviewsData?.averageRating ?? 0} / 5 ({reviewsData?.reviewCount ?? 0}{' '}
+                  reviews)
+                </p>
+                {Array.isArray(reviewsData?.reviews) && reviewsData.reviews.length > 0 ? (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 14 }}>
+                    {reviewsData.reviews.map((rev, idx) => (
+                      <div key={idx} className="surface-card" style={{ padding: 12 }}>
+                        <div className="meta-line">
+                          <strong>{rev.customerName || 'Customer'}</strong>
+                          <span aria-hidden="true">·</span>
+                          <span>Rating {rev.rating}/5</span>
+                        </div>
+                        {rev.comment && <p style={{ margin: '6px 0 0', fontSize: 14 }}>{rev.comment}</p>}
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="meta-line" style={{ marginBottom: 14 }}>
+                    No customer reviews yet.
+                  </p>
+                )}
+              </div>
+            )}
+
+            {customerSession?.token && (
+              <form onSubmit={handleSubmitReview} className="form-grid" style={{ marginTop: 12 }}>
+                {reviewFeedback && (
+                  <div className="alert alert-success form-field full">{reviewFeedback}</div>
+                )}
+                <div className="form-field">
+                  <label className="form-label" htmlFor="rev-rating">
+                    Your Rating (Delivered orders only)
+                  </label>
+                  <select
+                    id="rev-rating"
+                    className="select"
+                    value={reviewRating}
+                    onChange={(e) => setReviewRating(Number(e.target.value))}
+                  >
+                    {[5, 4, 3, 2, 1].map((r) => (
+                      <option key={r} value={r}>
+                        {r} Stars
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="form-field">
+                  <label className="form-label" htmlFor="rev-comment">
+                    Review Comment
+                  </label>
+                  <input
+                    id="rev-comment"
+                    className="input"
+                    value={reviewComment}
+                    onChange={(e) => setReviewComment(e.target.value)}
+                    placeholder="Share your experience..."
+                  />
+                </div>
+                <div className="form-field full">
+                  <button type="submit" className="btn btn-dark btn-sm" disabled={reviewSubmitting}>
+                    {reviewSubmitting ? 'Submitting...' : 'Submit Review'}
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Cart Drawer */}
+      {showCart && (
+        <div className="drawer-backdrop" role="dialog" aria-modal="true" aria-label="Shopping Cart">
+          <div className="drawer-panel">
+            <div className="modal-header" style={{ marginBottom: 0 }}>
+              <h3>Shopping Cart ({cartItemCount})</h3>
+              <button
+                type="button"
+                className="btn btn-outline btn-sm"
+                onClick={() => setShowCart(false)}
+              >
+                Close
+              </button>
+            </div>
+
+            {cart.length === 0 ? (
+              <div className="empty-state">
+                Your cart is empty. Add live products from the marketplace catalog.
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 12, flex: 1 }}>
+                {cart.map((item) => (
+                  <div
+                    key={`${item.productId}:${item.variantId || ''}`}
+                    className="surface-card"
+                    style={{ padding: 12 }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        gap: 10,
+                        marginBottom: 8
+                      }}
+                    >
+                      <div>
+                        <strong>{item.name}</strong>
+                        <div className="meta-line">
+                          <span className="font-mono">{item.sku}</span>
+                          {item.variantLabel && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span>{item.variantLabel}</span>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                      <strong className="tabular-nums">
+                        {formatMinorToPkr(item.price * item.quantity)}
+                      </strong>
+                    </div>
+
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <button
+                        type="button"
+                        className="btn btn-outline btn-sm"
+                        onClick={() => updateCartQty(item.productId, item.variantId, -1)}
+                      >
+                        -
+                      </button>
+                      <span className="tabular-nums" style={{ minWidth: 24, textAlign: 'center' }}>
+                        {item.quantity}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-outline btn-sm"
+                        disabled={item.quantity >= item.stock}
+                        onClick={() => updateCartQty(item.productId, item.variantId, 1)}
+                      >
+                        +
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-danger-outline btn-sm"
+                        style={{ marginLeft: 'auto' }}
+                        onClick={() =>
+                          updateCartQty(item.productId, item.variantId, -item.quantity)
+                        }
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  </div>
+                ))}
+
+                <div style={{ marginTop: 'auto', paddingTop: 12, borderTop: '1px solid var(--border-hairline)' }}>
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      marginBottom: 12
+                    }}
+                  >
+                    <span>Items Subtotal</span>
+                    <strong className="tabular-nums" style={{ fontSize: 18 }}>
+                      {formatMinorToPkr(cartSubtotalMinor)}
+                    </strong>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    style={{ width: '100%' }}
+                    onClick={() => {
+                      setShowCart(false);
+                      setShowCheckout(true);
+                    }}
+                  >
+                    Proceed to Checkout
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Authenticated Real Checkout Modal */}
+      <CheckoutModal
+        open={showCheckout}
+        onClose={() => setShowCheckout(false)}
+        cart={cart}
+        session={customerSession}
+        onAuthSuccess={handleCustomerAuthSuccess}
+        onLogout={handleCustomerLogout}
+        onOrderConfirmed={() => {
+          setCart([]);
+          loadMarketplaceProducts();
+        }}
+      />
+
+      <footer className="site-footer">
+        ALI DADA BAZAAR · Multi-Tenant Creator Marketplace · COD · JazzCash · EasyPaisa · Stripe
+      </footer>
+    </div>
+  );
+}
