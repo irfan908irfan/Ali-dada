@@ -5748,6 +5748,16 @@ app.post(
 app.use(globalLimiter);
 app.use(express.json({ limit: '10kb' }));
 
+// Mount read-only AI advisory routes strictly under /api/(v1|v2/)?ai so the AI router's 404 handler never intercepts marketplace routes.
+const aiRouter = require('./AI/AIRoutes');
+const AI_ROUTE_PREFIX_REGEX = /^\/api\/(?:v[12]\/)?ai(?:\/|$)/i;
+app.use((req, res, next) => {
+  if (AI_ROUTE_PREFIX_REGEX.test(req.path)) {
+    return aiRouter(req, res, next);
+  }
+  return next();
+});
+
 // --- Sub-Part 4.2: Health, Auth, Password Reset & Logout Routes ---
 
 app.get('/health', (req, res) => {

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { SellerAiAdvisorPanel } from './AIPanel';
 import {
   createProduct,
   creatorLogin,
@@ -578,6 +579,13 @@ export function SellerDashboard({
         >
           Orders ({orders.length})
         </button>
+        <button
+          type="button"
+          className={`segmented-btn ${tab === 'ai' ? 'active' : ''}`}
+          onClick={() => setTab('ai')}
+        >
+          AI Advisor
+        </button>
       </div>
 
       {tab === 'products' && (
@@ -952,6 +960,14 @@ export function SellerDashboard({
             </div>
           )}
         </div>
+      )}
+
+      {tab === 'ai' && (
+        <SellerAiAdvisorPanel
+          session={session}
+          products={products}
+          onLogout={onLogout}
+        />
       )}
     </div>
   );

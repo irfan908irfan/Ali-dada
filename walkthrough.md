@@ -1,7 +1,7 @@
 # Security Summary
 
-**Reviewed Files**: 9 (`backend/server.js`, `backend/models/Order.js`, `backend/models/Payout.js`, `backend/models/UserModels.js`, `api/index.js`, `frontend/src/App.jsx`, `frontend/src/services.js`, `frontend/src/CustomerViews.jsx`, `frontend/src/SuperAdminDashboard.jsx`)
-**Issues Resolved**: 15
+**Reviewed Files**: 12 (`backend/server.js`, `backend/AI/AIRoutes.js`, `backend/models/Order.js`, `backend/models/Payout.js`, `backend/models/UserModels.js`, `api/index.js`, `frontend/package.json`, `frontend/src/App.jsx`, `frontend/src/services.js`, `frontend/src/CustomerViews.jsx`, `frontend/src/SuperAdminDashboard.jsx`, `frontend/src/AIPanel.jsx`)
+**Issues Resolved**: 21
 
 ### Issues Resolved
 | Area | File | Line | What Was Happening | Impact | Status | How It Was Fixed |
@@ -20,6 +20,12 @@
 | Legacy Wildcard CORS Root API Stub | `api/index.js` | 6 | Unused root `/api/index.js` exposed `cors({ origin: '*' })` and an unfiltered `products` collection read without tenant/active checks. | High | Fixed | Replaced the legacy stub with direct delegation to the hardened `backend/server.js` Express app and `connectDB`. |
 | Browser Session Token Persistence | `frontend/src/services.js` | 43 | Customer, Seller, and SuperAdmin JWT tokens were stored in `localStorage`, increasing exposure if browser storage is inspected by scripts. | Medium | Fixed | Moved auth sessions strictly to an in-memory `Map` while retaining non-sensitive cart items in `localStorage`. |
 | Image URL Scheme Validation | `frontend/src/App.jsx` | 17 | Product card image rendering accepted raw `imageUrl` strings without verifying safe `http:` / `https:` URL schemes on the client. | Low | Fixed | Added `isSafeHttpUrl` check in `ProductMedia` before passing URLs to `<img src>`. |
+| Unmounted AI Advisory Routes | `backend/server.js` | 5751 | `backend/AI/AIRoutes.js` was never mounted on the Express app, leaving all 51 primary AI routes (153 with `v1`/`v2` aliases) unreachable, while its internal catch-all 404 handler would swallow marketplace routes if mounted globally. | Medium | Fixed | Mounted `aiRouter` strictly under `/^\/api\/(?:v[12]\/)?ai(?:\/|$)/i` after `globalLimiter` and `express.json({ limit: '10kb' })` so marketplace endpoints remain completely unaffected. |
+| AI Connector Schema & Role Mismatch | `backend/AI/AIRoutes.js` | 1759 | AI sales and product connectors queried non-existent `totalAmountMinor`, `priceMinor`, and `compareAtPriceMinor` fields and matched only uppercase `role: "CREATOR"`, returning empty or incorrect context on live MongoDB records. | Medium | Fixed | Updated connectors to read `totalAmount`/`subtotal`/`orderStatus` on `Order`, `price`/`compareAtPrice` on `Product` (respecting `PRICE_IS_IN_PKR`), and `{ $in: ["CREATOR", "Creator"] }` on `Creator` lookups. |
+| AI Provider Simulation Flag Exposure | `backend/AI/AIRoutes.js` | 2076 | Untrusted callers could pass `_simulateTimeout`, `_simulateRateLimit`, or `_simulateInvalidOutput` in AI request payloads to manipulate provider execution behavior. | Medium | Fixed | Gated all `_simulate*` flags behind explicit `config.allowTestSimulation === true && process.env.NODE_ENV !== "production"`, and added boolean-only `providersConfigured` status flags to `GET /api/ai/status`. |
+| Vulnerable Vite & esbuild Build Dependencies | `frontend/package.json` | 17 | `vite@5.4.21` and transitive `esbuild@0.21.5` carried 10 known advisories (1 critical, 1 high, 7 moderate, 1 low). | High | Fixed | Upgraded `vite` to `^6.4.6` (compatible with `@vitejs/plugin-react@4.x`), resolving 10 of 13 advisories; the remaining 3 `mongodb@6.20.0` advisories are pinned by `mongoose@8.x` and documented for a planned major `mongoose@9` migration. |
+| Same-Tenant Cross-Seller AI Context Exposure | `backend/AI/AIRoutes.js` | 1757 | When multiple sellers shared `default-tenant`, `getSalesContext` and `getProductContext` filtered only by `tenantId` without `creatorId`, allowing one seller's AI analysis to aggregate another seller's orders or read another seller's product. | High | Fixed | Passed `req.user` to sales, business, product, and marketing AI connectors and scoped `Order`/`Product` lookups by `creatorId: user.id` whenever `user.role === "creator"`. |
+| Structured AI Error Parsing in Client | `frontend/src/services.js` | 117 | `apiRequest` assumed `data.error` was a string, causing structured AI error responses (`{ error: { code, message } }`) to render as `[object Object]` in the UI. | Low | Fixed | Extracted `data.error.message` and `data.error.code` cleanly while preserving string error compatibility across all marketplace routes. |
 
 ### Safeguards Verified
 | Area | File | How It's Protected |
@@ -155,3 +161,62 @@ Checkout computes the coupon funding split, sets `platformSubsidyMinor` so platf
 
 #### Conclusion
 **Fix Verified** - Cross-origin requests remain blocked, same-origin frontend mutations work without wildcard CORS, and browser storage no longer holds auth tokens.
+
+---
+
+### 6. AI Advisory Engine Isolation, Honest 503 Handling & Simulation Guard
+
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | Unmounted Subsystem, Untrusted Input Flags & Schema Field Drift |
+| Impact | Medium |
+| Affected File | `backend/server.js:5751`, `backend/AI/AIRoutes.js:1759`, `backend/AI/AIRoutes.js:2076` |
+| Test Scenario | Calling `/api/ai/status` and `/api/ai/analyze` without auth, with a valid JWT and missing AI keys, with a mismatched `tenantId`, from an unauthorized role on `/api/ai/superadmin/overview`, with `_simulateTimeout: true`, and confirming `/api/products` is unaffected by the AI router's 404 handler. |
+
+#### How It Was Fixed
+`aiRouter` is mounted behind a strict `/api/(v1|v2/)?ai` prefix check so non-AI routes pass straight through. `AIRoutes.js` enforces JWT Bearer + `tokenVersion` + active status + RBAC + tenant isolation, reads `Order.totalAmount`/`Product.price` accurately, returns HTTP `503` (`PROVIDER_KEY_MISSING`) with no fake output when `OPENAI_API_KEY` and `GEMINI_API_KEY` are absent, and ignores `_simulate*` flags outside explicit non-production test harness config.
+
+#### Step-by-Step Trace
+| Step | What Happens in the Code | Outcome |
+|---|---|---|
+| 1 | Unauthenticated client calls `GET /api/ai/status` or `POST /api/ai/analyze` | Auth middleware rejects request -> **401 Unauthorized** |
+| 2 | Authenticated user calls `POST /api/ai/analyze` without provider keys (even with `_simulateTimeout: true`) | Simulation flag ignored; missing key check triggers -> **503 `PROVIDER_KEY_MISSING`** (no fake response) |
+| 3 | Caller passes mismatched `tenantId` or accesses `/api/ai/superadmin/overview` as a creator/customer | Tenant/RBAC middleware blocks request -> **403 Forbidden** |
+| 4 | Non-AI request arrives at `GET /api/products` or `GET /health` | `AI_ROUTE_PREFIX_REGEX` does not match -> Passes directly to marketplace routes (**200 OK**) |
+
+#### Conclusion
+**Fix Verified** - The AI Engine is mounted safely, strictly isolated from marketplace routes, accurate against MongoDB schemas, and fails honestly when credentials are unconfigured.
+
+---
+
+## Production Configuration Checklist
+
+Configure the following environment variables in your staging/production host (never commit `.env` files or secrets):
+
+- **Core Server & Auth**: `NODE_ENV=production`, `PORT=3000`, `MONGO_URI` (or `MONGODB_URI`), `JWT_SECRET` (minimum 32 random bytes), `ALLOWED_ORIGINS` (comma-separated exact frontend origins), `DEFAULT_TENANT_ID`, `TRUST_PROXY_HOPS`.
+- **Payment Gateways**:
+  - **Stripe**: `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_CURRENCY`, `STRIPE_AMOUNT_MULTIPLIER`, `STRIPE_WEBHOOK_TOLERANCE_SEC`.
+  - **JazzCash**: `JAZZCASH_MERCHANT_ID`, `JAZZCASH_PASSWORD`, `JAZZCASH_INTEGRITY_SALT`, `JAZZCASH_RETURN_URL`, `JAZZCASH_MWALLET_URL`, `JAZZCASH_REFUND_URL`.
+  - **EasyPaisa**: `EASYPAISA_STORE_ID`, `EASYPAISA_USERNAME`, `EASYPAISA_PASSWORD`, `EASYPAISA_HASH_KEY`, `EASYPAISA_MA_PAYMENT_URL`, `EASYPAISA_REFUND_URL`.
+- **AI Providers (Server-Side Only)**: `OPENAI_API_KEY`, `OPENAI_MODEL` (default `gpt-4o-mini`), `GEMINI_API_KEY`, `GEMINI_MODEL` (default `gemini-2.5-flash`), `AI_PROVIDER_TIMEOUT_MS`, `AI_ROUTE_TIMEOUT_MS`, `AI_MAX_REQUEST_BYTES`.
+- **Initial `SUPER_ADMIN` Account**: No default admin credentials are hardcoded or auto-seeded. Provision the first `SUPER_ADMIN` directly in MongoDB (using a strong bcrypt password hash with cost >= 12) with `role: "SUPER_ADMIN"`, `accountStatus: "Active"`, `isVerified: true`, and `tokenVersion: 0`, then sign in through the SuperAdmin tab.
+
+---
+
+## Remaining MongoDB Driver Advisories & `mongoose@9` Migration Plan
+
+- **Current Installed Versions**: `mongoose@8.24.15` pinning `mongodb@~6.20.0`.
+- **Remaining Advisories (3)**:
+  - `GHSA-qmhq-mh7j-xr7c` (critical, `<7.8.0`): SRV validation redirect risk.
+  - `GHSA-77w5-j825-v4qm` (high, `>=6.11.0 <6.22.0`): driver timeout reply exposure.
+  - `GHSA-c5cf-gf4q-92vj` (moderate, `<7.9.0`): OIDC `ENVIRONMENT` confusion token leak.
+- **Why Deferred**: All 3 require `mongodb@7.9+` (`mongoose@9`). Static compatibility checks confirmed **9 incompatible `pre()` hooks using the removed `next()` callback parameter** in `backend/models/Order.js` (`lines 1259, 1491, 1901, 4920, 4925, 4972, 4989, 5007, 5962`). All other models (`Payout.js`, `Product.js`, `UserModels.js`, `AuditLog.js`) already omit `next()`, all `mongoose.Types.ObjectId(...)` calls already use `new`, and the only `findByIdAndRemove` reference (`backend/AI/AIController.js:115`) is a blocked-method name string.
+- **Exact Migration Steps (Dedicated Test Branch / Staging DB)**:
+  1. Refactor all 9 `pre()` hooks in `backend/models/Order.js` to return Promises / use `async` and `throw` errors instead of calling `next(err)`.
+  2. Review the 20 `{ new: true }` options across `backend/models/*` and `backend/server.js` against Mongoose 9 `returnDocument: 'after'` semantics.
+  3. Upgrade `backend/package.json` to `mongoose@^9` (pulling `mongodb@^7.9`) in an isolated branch and run `bun audit` to confirm 0 advisories.
+  4. Run full staging regression tests covering checkout, multi-vendor child orders, Stripe/JazzCash/EasyPaisa webhooks, partial refunds, wallet updates, payout approvals, coupon validation, and physical deletion guards before deploying.
+- **Current Mitigations**: Keep `MONGO_URI` strictly server-controlled pointing to the trusted MongoDB Atlas hostname (never accept user-supplied URIs), and do not enable MongoDB OIDC human-callback authentication.
+
+

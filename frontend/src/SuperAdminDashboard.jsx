@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { SuperAdminAiOverviewPanel } from './AIPanel';
 import {
   adminLogin,
   creatorLogout,
@@ -450,6 +451,15 @@ export function SuperAdminDashboard({
           >
             Audit Logs ({auditLogs.length})
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'ai'}
+            className={`segmented-btn ${tab === 'ai' ? 'active' : ''}`}
+            onClick={() => setTab('ai')}
+          >
+            AI Overview
+          </button>
         </div>
       </div>
 
@@ -880,6 +890,10 @@ export function SuperAdminDashboard({
             </tbody>
           </table>
         </div>
+      )}
+
+      {tab === 'ai' && (
+        <SuperAdminAiOverviewPanel session={session} onLogout={onLogout} />
       )}
     </div>
   );

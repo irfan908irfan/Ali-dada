@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
-import { CheckoutModal, CustomerOrdersView } from './CustomerViews';
+import { CustomerAiAssistant } from './AIPanel';
+import { CheckoutModal, CustomerAuthPanel, CustomerOrdersView } from './CustomerViews';
 import { SellerDashboard } from './SellerDashboard';
 import { SuperAdminDashboard } from './SuperAdminDashboard';
 import {
@@ -348,6 +349,13 @@ export default function App() {
             </button>
             <button
               type="button"
+              className={`nav-link ${view === 'assistant' ? 'active' : ''}`}
+              onClick={() => setView('assistant')}
+            >
+              AI Assistant
+            </button>
+            <button
+              type="button"
               className={`nav-link ${view === 'seller' ? 'active' : ''}`}
               onClick={() => setView('seller')}
             >
@@ -659,6 +667,21 @@ export default function App() {
             session={customerSession}
             onAuthSuccess={handleCustomerAuthSuccess}
             onLogout={handleCustomerLogout}
+          />
+        )}
+
+        {view === 'assistant' && (
+          <CustomerAiAssistant
+            session={customerSession}
+            products={products}
+            onLogout={handleCustomerLogout}
+            authPrompt={
+              <CustomerAuthPanel
+                session={customerSession}
+                onAuthSuccess={handleCustomerAuthSuccess}
+                onLogout={handleCustomerLogout}
+              />
+            }
           />
         )}
 

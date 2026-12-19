@@ -115,14 +115,16 @@ async function apiRequest(path, { method = 'GET', token = '', body } = {}) {
   }
 
   if (!res.ok) {
+    const errorObj = data?.error && typeof data.error === 'object' ? data.error : null;
     const message =
-      data?.error ||
+      (typeof data?.error === 'string' && data.error) ||
+      errorObj?.message ||
       data?.message ||
       `Request failed with status ${res.status}.`;
     const err = new Error(message);
     err.status = res.status;
-    err.code = data?.code || null;
-    err.details = data?.details || null;
+    err.code = errorObj?.code || data?.code || null;
+    err.details = errorObj?.details || data?.details || null;
     err.payload = data;
     throw err;
   }
@@ -493,3 +495,92 @@ export async function getAuditLogs(token, { page = 1, limit = 30 } = {}) {
   params.set('limit', String(limit));
   return apiRequest(`/audit-logs?${params.toString()}`, { token });
 }
+
+// ---------- Read-Only AI Advisory Routes (Authenticated, Server-Side Keys Only) ----------
+
+export async function getAiStatus(token) {
+  return apiRequest('/ai/status', { token });
+}
+
+export async function getAiUsage(token) {
+  return apiRequest('/ai/usage', { token });
+}
+
+export async function askCustomerAiQuestion(token, { prompt, productId = '', orderId = '' }) {
+  const body = { prompt: String(prompt || '').trim() };
+  if (productId && productId.trim()) body.productId = productId.trim();
+  if (orderId && orderId.trim()) body.orderId = orderId.trim();
+  return apiRequest('/ai/customer-questions', {
+    method: 'POST',
+    token,
+    body
+  });
+}
+
+export async function getCustomerProductRecommendations(
+  token,
+  { prompt, productId = '', limit = 5 }
+) {
+  const body = {
+    prompt: String(prompt || '').trim(),
+    limit: Math.max(1, Math.min(10, Number(limit) || 5))
+  };
+  if (productId && productId.trim()) body.productId = productId.trim();
+  return apiRequest('/ai/product-recommendations', {
+    method: 'POST',
+    token,
+    body
+  });
+}
+
+export async function runSellerSalesAnalysis(token, { period = '30d', prompt = '' }) {
+  const body = { period };
+  if (prompt && prompt.trim()) body.prompt = prompt.trim();
+  return apiRequest('/ai/sales-analysis', {
+    method: 'POST',
+    token,
+    body
+  });
+}
+
+export async function runSellerProductAnalysis(token, { productId, prompt = '' }) {
+  const body = {};
+  if (productId && productId.trim()) body.productId = productId.trim();
+  if (prompt && prompt.trim()) body.prompt = prompt.trim();
+  return apiRequest('/ai/product-analysis', {
+    method: 'POST',
+    token,
+    body
+  });
+}
+
+export async function getSuperAdminAiOverview(token) {
+  return apiRequest('/ai/superadmin/overview', { token });
+}
+
+export async function runSuperAdminPlatformAnalysis(
+  token,
+  { scope = 'platform-wide', costWindow = 'current-billing-cycle', prompt = '' }
+) {
+  const body = { scope, costWindow };
+  if (prompt && prompt.trim()) body.prompt = prompt.trim();
+  return apiRequest('/ai/superadmin/platform-analysis', {
+    method: 'POST',
+    token,
+    body
+  });
+}
+
+export async function runSuperAdminSystemAnalysis(
+  token,
+  { scope = 'platform-wide', costWindow = 'current-billing-cycle', prompt = '' }
+) {
+  const body = { scope, costWindow };
+  if (prompt && prompt.trim()) body.prompt = prompt.trim();
+  return apiRequest('/ai/superadmin/system-analysis', {
+    method: 'POST',
+    token,
+    body
+  });
+}
+

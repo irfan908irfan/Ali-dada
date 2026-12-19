@@ -733,7 +733,7 @@ function createAuthenticationMiddleware(authConfig = {}) {
           if (Creator && customer.tenantId) {
             tenantCreator = await Creator.findOne({
               tenantId: customer.tenantId,
-              role: "CREATOR",
+              role: { $in: ["CREATOR", "Creator"] },
               isDeleted: false,
               accountStatus: "Active",
             }).lean();
@@ -884,7 +884,7 @@ function createAuthenticationMiddleware(authConfig = {}) {
         if (customer && Creator && customer.tenantId) {
           tenantCreator = await Creator.findOne({
             tenantId: customer.tenantId,
-            role: "CREATOR",
+            role: { $in: ["CREATOR", "Creator"] },
             isDeleted: false,
             accountStatus: "Active",
           }).lean();
@@ -1719,7 +1719,7 @@ function createDefaultConnectors() {
       if (isDbReady()) {
         const { Creator } = getSaaSModels();
         if (Creator) {
-          const creatorDoc = await Creator.findOne({ tenantId, role: "CREATOR", isDeleted: false }).lean();
+          const creatorDoc = await Creator.findOne({ tenantId, role: { $in: ["CREATOR", "Creator"] }, isDeleted: false }).lean();
           if (creatorDoc) {
             return {
               tenantId,
@@ -1754,18 +1754,22 @@ function createDefaultConnectors() {
       };
     },
 
-    async getSalesContext(tenantId, input = {}) {
+    async getSalesContext(tenantId, input = {}, user = null) {
       if (isDbReady()) {
         const { Order } = getSaaSModels();
         if (Order) {
-          const dbOrders = await Order.find({ tenantId })
-            .select("totalAmountMinor subtotalMinor status createdAt")
+          const orderFilter = { tenantId };
+          if (user && user.role === "creator" && user.id) {
+            orderFilter.creatorId = user.id;
+          }
+          const dbOrders = await Order.find(orderFilter)
+            .select("totalAmount subtotal orderStatus totalAmountMinor subtotalMinor status createdAt")
             .sort({ createdAt: -1 })
             .limit(250)
             .lean();
           if (dbOrders.length > 0) {
             const grossRevenueMinor = dbOrders.reduce(
-              (sum, o) => sum + (Number(o && o.totalAmountMinor) || 0),
+              (sum, o) => sum + (Number(o && (o.totalAmount ?? o.totalAmountMinor)) || 0),
               0
             );
             const grossRevenue = Number((grossRevenueMinor / 100).toFixed(2));
@@ -1800,20 +1804,37 @@ function createDefaultConnectors() {
       };
     },
 
-    async getProductContext(tenantId, input = {}) {
+    async getProductContext(tenantId, input = {}, user = null) {
       if (isDbReady() && input.productId) {
         const { Product } = getSaaSModels();
         if (Product) {
-          const prod = await Product.findOne({ _id: input.productId, tenantId, isDeleted: false }).lean();
+          const productFilter = { _id: input.productId, tenantId, isDeleted: false };
+          if (user && user.role === "creator" && user.id) {
+            productFilter.creatorId = user.id;
+          }
+          const prod = await Product.findOne(productFilter).lean();
           if (prod) {
+            const priceIsInPkr = String(process.env.PRICE_IS_IN_PKR || "").trim().toLowerCase() === "true";
+            const resolvedPrice =
+              typeof prod.priceMinor === "number"
+                ? prod.priceMinor / 100
+                : typeof prod.price === "number"
+                  ? priceIsInPkr ? prod.price : prod.price / 100
+                  : null;
+            const resolvedCompareAtPrice =
+              typeof prod.compareAtPriceMinor === "number"
+                ? prod.compareAtPriceMinor / 100
+                : typeof prod.compareAtPrice === "number"
+                  ? priceIsInPkr ? prod.compareAtPrice : prod.compareAtPrice / 100
+                  : null;
             return {
               tenantId,
               dataSource: "database",
               productId: String(prod._id),
               productName: prod.title || prod.name || null,
               category: prod.category || null,
-              price: typeof prod.priceMinor === "number" ? prod.priceMinor / 100 : null,
-              compareAtPrice: typeof prod.compareAtPriceMinor === "number" ? prod.compareAtPriceMinor / 100 : null,
+              price: resolvedPrice,
+              compareAtPrice: resolvedCompareAtPrice,
               images: Array.isArray(prod.images) ? prod.images : [],
               description: prod.description || "",
             };
@@ -2073,19 +2094,22 @@ function createDefaultAIProvider(config = {}) {
     };
   };
 
+  const allowTestSimulation =
+    config.allowTestSimulation === true && process.env.NODE_ENV !== "production";
+
   const invokeSingleProvider = async (providerName, taskName, payload) => {
-    if (payload && payload._simulateTimeout) {
+    if (allowTestSimulation && payload && payload._simulateTimeout) {
       await new Promise((_r, rej) =>
         setTimeout(() => rej(Object.assign(new Error(`${providerName} timed out`), { code: "PROVIDER_TIMEOUT" })), 30)
       );
     }
-    if (payload && payload._simulateRateLimit) {
+    if (allowTestSimulation && payload && payload._simulateRateLimit) {
       throw Object.assign(new Error(`${providerName} rate limit exceeded`), {
         code: "PROVIDER_RATE_LIMIT",
         statusCode: 429,
       });
     }
-    if (payload && payload._simulateInvalidOutput) {
+    if (allowTestSimulation && payload && payload._simulateInvalidOutput) {
       return null;
     }
 
@@ -2263,6 +2287,10 @@ function createRealAIControllers({ connectors, aiProvider }) {
         status: "operational",
         apiVersion: req.apiVersion,
         supportedVersions: SUPPORTED_API_VERSIONS,
+        providersConfigured: {
+          openai: Boolean(aiProvider && aiProvider.hasOpenAIKey),
+          gemini: Boolean(aiProvider && aiProvider.hasGeminiKey),
+        },
         runtime: metrics.runtime,
       });
     },
@@ -2354,7 +2382,7 @@ function createRealAIControllers({ connectors, aiProvider }) {
       const input = req.validatedBody;
       const [storeCtx, salesCtx] = await Promise.all([
         connectors.getStoreContext(req.tenantId, input),
-        connectors.getSalesContext(req.tenantId, input),
+        connectors.getSalesContext(req.tenantId, input, req.user),
       ]);
       const aiResult = await aiProvider.runTask("business.advice", {
         storeCtx,
@@ -2373,7 +2401,7 @@ function createRealAIControllers({ connectors, aiProvider }) {
       const input = req.validatedBody;
       const [storeCtx, salesCtx] = await Promise.all([
         connectors.getStoreContext(req.tenantId, input),
-        connectors.getSalesContext(req.tenantId, input),
+        connectors.getSalesContext(req.tenantId, input, req.user),
       ]);
       const aiResult = await aiProvider.runTask("business.analysis", {
         storeCtx,
@@ -2392,7 +2420,7 @@ function createRealAIControllers({ connectors, aiProvider }) {
       const input = req.validatedBody;
       const [storeCtx, salesCtx] = await Promise.all([
         connectors.getStoreContext(req.tenantId, input),
-        connectors.getSalesContext(req.tenantId, input),
+        connectors.getSalesContext(req.tenantId, input, req.user),
       ]);
       const aiResult = await aiProvider.runTask("business.improvements", {
         storeCtx,
@@ -2410,7 +2438,7 @@ function createRealAIControllers({ connectors, aiProvider }) {
     // 5.4 Product Routes
     productAdvice: async (req, res) => {
       const input = req.validatedBody;
-      const productCtx = await connectors.getProductContext(req.tenantId, input);
+      const productCtx = await connectors.getProductContext(req.tenantId, input, req.user);
       const aiResult = await aiProvider.runTask("product.advice", { productCtx, input });
       return sendValidated(res, req, "5.4 Product Routes", "product-advice", {
         productContext: productCtx,
@@ -2420,7 +2448,7 @@ function createRealAIControllers({ connectors, aiProvider }) {
 
     productAnalysis: async (req, res) => {
       const input = req.validatedBody;
-      const productCtx = await connectors.getProductContext(req.tenantId, input);
+      const productCtx = await connectors.getProductContext(req.tenantId, input, req.user);
       const imageAnalysis =
         productCtx.images.length > 0
           ? await aiProvider.analyzeVision({ images: productCtx.images, task: "product-analysis" })
@@ -2445,7 +2473,7 @@ function createRealAIControllers({ connectors, aiProvider }) {
 
     productImprovements: async (req, res) => {
       const input = req.validatedBody;
-      const productCtx = await connectors.getProductContext(req.tenantId, input);
+      const productCtx = await connectors.getProductContext(req.tenantId, input, req.user);
       const imageAnalysis =
         productCtx.images.length > 0
           ? await aiProvider.analyzeVision({ images: productCtx.images, task: "product-improvements" })
@@ -2527,7 +2555,7 @@ function createRealAIControllers({ connectors, aiProvider }) {
     // 5.6 Sales Routes
     salesAnalysis: async (req, res) => {
       const input = req.validatedBody;
-      const salesCtx = await connectors.getSalesContext(req.tenantId, input);
+      const salesCtx = await connectors.getSalesContext(req.tenantId, input, req.user);
       const revenueReport = await aiProvider.runTask("sales.revenue-analysis", salesCtx);
       const orderReport = await aiProvider.runTask("sales.order-analysis", salesCtx);
       return sendValidated(res, req, "5.6 Sales Routes", "sales-analysis", {
@@ -2540,7 +2568,7 @@ function createRealAIControllers({ connectors, aiProvider }) {
 
     salesAdvice: async (req, res) => {
       const input = req.validatedBody;
-      const salesCtx = await connectors.getSalesContext(req.tenantId, input);
+      const salesCtx = await connectors.getSalesContext(req.tenantId, input, req.user);
       const report = await aiProvider.runTask("sales.advice", { salesCtx, input });
       return sendValidated(res, req, "5.6 Sales Routes", "sales-advice", {
         reportType: "sales-advice-report",
@@ -2551,7 +2579,7 @@ function createRealAIControllers({ connectors, aiProvider }) {
 
     salesImprovements: async (req, res) => {
       const input = req.validatedBody;
-      const salesCtx = await connectors.getSalesContext(req.tenantId, input);
+      const salesCtx = await connectors.getSalesContext(req.tenantId, input, req.user);
       const report = await aiProvider.runTask("sales.improvements", { salesCtx, input });
       return sendValidated(res, req, "5.6 Sales Routes", "sales-improvements", {
         reportType: "sales-improvements-report",
@@ -2565,7 +2593,7 @@ function createRealAIControllers({ connectors, aiProvider }) {
       const input = req.validatedBody;
       const [storeCtx, productCtx] = await Promise.all([
         connectors.getStoreContext(req.tenantId, input),
-        connectors.getProductContext(req.tenantId, input),
+        connectors.getProductContext(req.tenantId, input, req.user),
       ]);
       const aiResult = await aiProvider.runTask("marketing.advice", { storeCtx, productCtx, input });
       return sendValidated(res, req, "5.7 Marketing Routes", "marketing-advice", {
@@ -2579,7 +2607,7 @@ function createRealAIControllers({ connectors, aiProvider }) {
       const input = req.validatedBody;
       const [storeCtx, productCtx] = await Promise.all([
         connectors.getStoreContext(req.tenantId, input),
-        connectors.getProductContext(req.tenantId, input),
+        connectors.getProductContext(req.tenantId, input, req.user),
       ]);
       const aiResult = await aiProvider.runTask("marketing.analysis", { storeCtx, productCtx, input });
       return sendValidated(res, req, "5.7 Marketing Routes", "marketing-analysis", {
@@ -2593,7 +2621,7 @@ function createRealAIControllers({ connectors, aiProvider }) {
       const input = req.validatedBody;
       const [storeCtx, productCtx] = await Promise.all([
         connectors.getStoreContext(req.tenantId, input),
-        connectors.getProductContext(req.tenantId, input),
+        connectors.getProductContext(req.tenantId, input, req.user),
       ]);
       const generatedContent = await aiProvider.runTask("marketing.content-generation", {
         storeCtx,
@@ -3025,11 +3053,14 @@ function createAIRouter(options = {}) {
     }),
     aiProvider: new Proxy(baseAIProvider, {
       get(target, prop) {
+        if (prop === "hasOpenAIKey" || prop === "hasGeminiKey" || prop === "providerOrder") {
+          return target[prop];
+        }
         return (...args) => {
           const req = resolveRequestFromArgs(args);
           const activeProvider = (req && req.aiProvider) || target;
           const fn = activeProvider[prop] || target[prop];
-          return fn.apply(activeProvider, args);
+          return typeof fn === "function" ? fn.apply(activeProvider, args) : fn;
         };
       },
     }),
