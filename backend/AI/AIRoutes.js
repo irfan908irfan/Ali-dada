@@ -1984,6 +1984,23 @@ function createDefaultConnectors() {
   };
 }
 
+const PLACEHOLDER_API_KEYS = new Set([
+  "MY_GEMINI_API_KEY",
+  "MY_OPENAI_API_KEY",
+  "YOUR_GEMINI_API_KEY",
+  "YOUR_OPENAI_API_KEY",
+  "GEMINI_API_KEY",
+  "OPENAI_API_KEY",
+]);
+
+function isConfiguredApiKey(value) {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  if (PLACEHOLDER_API_KEYS.has(trimmed.toUpperCase())) return false;
+  return true;
+}
+
 function createDefaultAIProvider(config = {}) {
   const providerOrder = Array.isArray(config.providerOrder) && config.providerOrder.length > 0
     ? config.providerOrder
@@ -1991,7 +2008,7 @@ function createDefaultAIProvider(config = {}) {
   const openaiKey = config.openaiApiKey !== undefined ? config.openaiApiKey : process.env.OPENAI_API_KEY || "";
   const geminiKey = config.geminiApiKey !== undefined ? config.geminiApiKey : process.env.GEMINI_API_KEY || "";
   const openaiModel = config.openaiModel || process.env.OPENAI_MODEL || "gpt-4o-mini";
-  const geminiModel = config.geminiModel || process.env.GEMINI_MODEL || "gemini-2.5-flash";
+  const geminiModel = config.geminiModel || process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
   const providerTimeoutMs = Number(config.providerTimeoutMs || process.env.AI_PROVIDER_TIMEOUT_MS || 8000);
 
   const callRealOpenAI = async (taskName, payload, signal) => {
@@ -2115,9 +2132,9 @@ function createDefaultAIProvider(config = {}) {
 
     const hasKey =
       providerName === "openai"
-        ? Boolean(config.mockOpenAIExecutor || (typeof openaiKey === "string" && openaiKey.trim().length > 0))
+        ? Boolean(config.mockOpenAIExecutor || isConfiguredApiKey(openaiKey))
         : providerName === "gemini"
-          ? Boolean(config.mockGeminiExecutor || (typeof geminiKey === "string" && geminiKey.trim().length > 0))
+          ? Boolean(config.mockGeminiExecutor || isConfiguredApiKey(geminiKey))
           : false;
 
     if (!hasKey) {
@@ -2196,8 +2213,8 @@ function createDefaultAIProvider(config = {}) {
 
   return {
     providerOrder,
-    hasOpenAIKey: Boolean(openaiKey && openaiKey.trim()),
-    hasGeminiKey: Boolean(geminiKey && geminiKey.trim()),
+    hasOpenAIKey: isConfiguredApiKey(openaiKey),
+    hasGeminiKey: isConfiguredApiKey(geminiKey),
     async runTask(taskName, payload) {
       return executeWithFailover(taskName, payload);
     },
@@ -3402,6 +3419,7 @@ async function runAIQASuite(routerInstance = createAIRouter()) {
   try {
     const badOutProvider = createDefaultAIProvider({
       openaiApiKey: "sk-test",
+      geminiApiKey: "",
       mockOpenAIExecutor: async () => null,
     });
     await badOutProvider.runTask("main.analyze", { _simulateInvalidOutput: true });
