@@ -888,7 +888,20 @@ export function SellerDashboard({
                             </div>
                           ))}
                         </td>
-                        <td className="tabular-nums">{formatMinorToPkr(ord.totalAmount)}</td>
+                        <td className="tabular-nums">
+                          <strong>{formatMinorToPkr(ord.totalAmount)}</strong>
+                          <div className="meta-line">
+                            <span>Sub {formatMinorToPkr(ord.subtotal)}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>Del {formatMinorToPkr(ord.deliveryCharges)}</span>
+                            {Number(ord.discountAmount || 0) > 0 && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span>Disc -{formatMinorToPkr(ord.discountAmount)}</span>
+                              </>
+                            )}
+                          </div>
+                        </td>
                         <td>
                           {ord.paymentMethod} · {ord.paymentStatus}
                         </td>

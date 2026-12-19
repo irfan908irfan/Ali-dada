@@ -448,34 +448,75 @@ export function CheckoutModal({
               </div>
             )}
 
-            <div className="data-table-wrap">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Order #</th>
-                    <th>Order Status</th>
-                    <th>Payment</th>
-                    <th>Total</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {(orderReceipt.orders || (orderReceipt.order ? [orderReceipt.order] : [])).map(
-                    (ord) => (
-                      <tr key={ord._id || ord.orderNumber}>
-                        <td className="font-mono">{ord.orderNumber}</td>
-                        <td>{ord.orderStatus}</td>
-                        <td>
-                          {ord.paymentMethod} · {ord.paymentStatus}
-                        </td>
-                        <td className="tabular-nums">
-                          {formatMinorToPkr(ord.totalAmount)}
-                        </td>
-                      </tr>
-                    )
+            {(() => {
+              const receiptOrders = orderReceipt.orders || (orderReceipt.order ? [orderReceipt.order] : []);
+              const grandTotal = receiptOrders.reduce((s, o) => s + Number(o.totalAmount || 0), 0);
+              const firstAddr = receiptOrders[0]?.shippingAddress;
+              return (
+                <>
+                  {firstAddr && (
+                    <div className="meta-line" style={{ marginBottom: 12 }}>
+                      <span>Ship to:</span>
+                      <strong>
+                        {firstAddr.fullName ? `${firstAddr.fullName}, ` : ''}
+                        {firstAddr.street}, {firstAddr.city}
+                        {firstAddr.phone ? ` (${firstAddr.phone})` : ''}
+                      </strong>
+                    </div>
                   )}
-                </tbody>
-              </table>
-            </div>
+                  <div className="data-table-wrap">
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>Order #</th>
+                          <th>Order Status</th>
+                          <th>Payment</th>
+                          <th>Amount Breakdown</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {receiptOrders.map((ord) => (
+                          <tr key={ord._id || ord.orderNumber}>
+                            <td className="font-mono">{ord.orderNumber}</td>
+                            <td>{ord.orderStatus}</td>
+                            <td>
+                              {ord.paymentMethod} · {ord.paymentStatus}
+                            </td>
+                            <td className="tabular-nums">
+                              <strong>{formatMinorToPkr(ord.totalAmount)}</strong>
+                              <div className="meta-line">
+                                <span>Subtotal {formatMinorToPkr(ord.subtotal)}</span>
+                                <span aria-hidden="true">·</span>
+                                <span>Delivery {formatMinorToPkr(ord.deliveryCharges)}</span>
+                                {Number(ord.discountAmount || 0) > 0 && (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span>Discount -{formatMinorToPkr(ord.discountAmount)}</span>
+                                  </>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                  {receiptOrders.length > 1 && (
+                    <div
+                      style={{
+                        marginTop: 12,
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        fontSize: 15
+                      }}
+                    >
+                      <span>Grand Total ({receiptOrders.length} orders)</span>
+                      <strong className="tabular-nums">{formatMinorToPkr(grandTotal)}</strong>
+                    </div>
+                  )}
+                </>
+              );
+            })()}
 
             <div style={{ marginTop: 18, display: 'flex', justifyContent: 'flex-end' }}>
               <button type="button" className="btn btn-primary" onClick={resetAndClose}>
@@ -936,6 +977,14 @@ export function CustomerOrdersView({ session, onAuthSuccess, onLogout }) {
                 <span>
                   Payment: {trackingInfo.paymentMethod} ({trackingInfo.paymentStatus})
                 </span>
+                {trackingInfo.totalAmount !== undefined && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="tabular-nums">
+                      Total: <strong>{formatMinorToPkr(trackingInfo.totalAmount)}</strong>
+                    </span>
+                  </>
+                )}
                 {trackingInfo.trackingNumber && (
                   <>
                     <span aria-hidden="true">·</span>
@@ -943,6 +992,11 @@ export function CustomerOrdersView({ session, onAuthSuccess, onLogout }) {
                   </>
                 )}
               </p>
+              {trackingInfo.cancellationReason && (
+                <div className="alert alert-warning" style={{ marginBottom: 10 }}>
+                  Cancellation Reason: {trackingInfo.cancellationReason}
+                </div>
+              )}
               {Array.isArray(trackingInfo.statusHistory) &&
                 trackingInfo.statusHistory.length > 0 && (
                   <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13 }}>
@@ -1002,7 +1056,20 @@ export function CustomerOrdersView({ session, onAuthSuccess, onLogout }) {
                       <td>
                         {order.paymentMethod} · {order.paymentStatus}
                       </td>
-                      <td className="tabular-nums">{formatMinorToPkr(order.totalAmount)}</td>
+                      <td className="tabular-nums">
+                        <strong>{formatMinorToPkr(order.totalAmount)}</strong>
+                        <div className="meta-line">
+                          <span>Sub {formatMinorToPkr(order.subtotal)}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>Del {formatMinorToPkr(order.deliveryCharges)}</span>
+                          {Number(order.discountAmount || 0) > 0 && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span>Disc -{formatMinorToPkr(order.discountAmount)}</span>
+                            </>
+                          )}
+                        </div>
+                      </td>
                       <td>
                         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                           <button

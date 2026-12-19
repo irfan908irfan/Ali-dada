@@ -3994,13 +3994,8 @@ async function createSingleChildOrderViaSaaSModel(
   }
 
   const persistedOrder = await Order.findById(childOrderDoc._id).session(session);
-  if (
-    persistedOrder &&
-    isPrimaryChildOrder &&
-    String(persistedOrder.parentOrderId) !== String(persistedOrder._id)
-  ) {
-    persistedOrder.parentOrderId = persistedOrder._id;
-    await persistedOrder.save(session ? { session } : undefined);
+  if (!persistedOrder) {
+    throw new ApiError(500, 'Failed to reload created order.');
   }
 
   if (paymentMethod === 'COD') {

@@ -796,7 +796,20 @@ export function SuperAdminDashboard({
                         <div className="meta-line font-mono">{o._id}</div>
                       </td>
                       <td className="font-mono">{o.tenantId}</td>
-                      <td className="tabular-nums">{formatMinorToPkr(o.totalAmount)}</td>
+                      <td className="tabular-nums">
+                        <strong>{formatMinorToPkr(o.totalAmount)}</strong>
+                        <div className="meta-line">
+                          <span>Sub {formatMinorToPkr(o.subtotal)}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>Del {formatMinorToPkr(o.deliveryCharges)}</span>
+                          {Number(o.discountAmount || 0) > 0 && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span>Disc -{formatMinorToPkr(o.discountAmount)}</span>
+                            </>
+                          )}
+                        </div>
+                      </td>
                       <td>
                         <div>
                           {o.paymentMethod} · <strong>{o.paymentStatus}</strong>
